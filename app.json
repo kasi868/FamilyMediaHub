@@ -14,7 +14,7 @@
     },
     "ios": {
       "supportsTablet": true,
-      "buildNumber": "13",
+      "buildNumber": "14",
       "bundleIdentifier": "com.pratap2.familymediahub",
       "infoPlist": {
         "NSPhotoLibraryUsageDescription": "Family Media Hub scans your photos and videos for LAN backup.",

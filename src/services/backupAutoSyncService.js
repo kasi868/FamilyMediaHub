@@ -1,7 +1,8 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as MediaLibrary from "expo-media-library";
+import { Platform } from "react-native";
 import { backupService } from "./backupService";
-import { BACKUP_QUEUE_STATUS, backupQueueMetaStore, backupQueueStore } from "./backupQueueStore";
+import { backupQueueMetaStore, backupQueueStore } from "./backupQueueStore";
 import {
   checkMediaLibraryPermissions,
   ensureMediaLibraryPermissions,
@@ -9,6 +10,7 @@ import {
 } from "../utils/permissionHelper";
 import { createBackupLogger } from "../utils/backupLogger";
 import { createAssetDedupKey } from "../utils/mediaConstants";
+import { resolveNullableFileSize } from "../utils/backupFileInfo";
 
 const SETTINGS_KEY = "@family-media-hub/backup-autosync-settings";
 const LAST_PERMISSION_TYPE_KEY = "@family-media-hub/backup-autosync-last-limited-type";
@@ -51,8 +53,17 @@ const TRANSIENT_BACKUP_META_FIELDS = {
   last_autosync_completed_count: 0,
 };
 
-let isRunning = false;
-let stopRequested = false;
+const settingsListeners = new Set();
+
+const notifySettingsListeners = (settings) => {
+  settingsListeners.forEach((listener) => {
+    try {
+      listener(settings);
+    } catch {
+      // Listener failures should not break persisted settings updates.
+    }
+  });
+};
 
 const stringToBytes = (value) => {
   const input = String(value || "");
@@ -125,6 +136,37 @@ const MIME_BY_EXTENSION = {
 
 const getAssetFileName = (asset, info = asset) =>
   String(info?.filename || asset?.filename || info?.uri || asset?.uri || "");
+
+const coercePositiveSize = (value) => {
+  const numeric = Number(value);
+  return Number.isFinite(numeric) && numeric > 0 ? numeric : null;
+};
+
+const getResolvedAssetUri = (asset, info = asset) =>
+  [info?.localUri, info?.uri, asset?.localUri, asset?.uri].find(
+    (value) => typeof value === "string" && value.trim()
+  ) || null;
+
+const getDetailedAssetInfo = async (asset) => {
+  if (Platform.OS !== "ios" || !MediaLibrary?.getAssetInfoAsync) {
+    return asset;
+  }
+
+  const refs = [asset, asset?.id, asset?.uri].filter(Boolean);
+
+  for (const ref of refs) {
+    try {
+      const info = await MediaLibrary.getAssetInfoAsync(ref);
+      if (info?.localUri || info?.uri || info?.filename || info?.fileSize || info?.size) {
+        return info;
+      }
+    } catch (_error) {
+      // Try the next ref shape. iOS legacy/new asset refs differ across Expo SDKs.
+    }
+  }
+
+  return asset;
+};
 
 const getAssetMimeType = (asset, info = asset) => {
   const explicitMime = String(info?.mimeType || asset?.mimeType || "").toLowerCase();
@@ -385,20 +427,23 @@ const scanMediaAssets = async (settings, options = {}) => {
     }
 
     try {
-      const uri = asset.uri;
-      const fileName = getAssetFileName(asset);
+      const info = await getDetailedAssetInfo(asset);
+      const uri = getResolvedAssetUri(asset, info);
+      const fileName = getAssetFileName(asset, info);
 
       if (!uri) {
         skipped.push(fileName || asset.id);
         continue;
       }
 
-      if (!isSupportedBackupAsset({ asset, info: asset, expectedType: asset.expectedBackupType })) {
+      if (!isSupportedBackupAsset({ asset, info, expectedType: asset.expectedBackupType })) {
         continue;
       }
 
-      const fallbackSize = asset.fileSize ?? asset.size ?? null;
-      const dedupKey = createAssetDedupKey(asset, asset, fallbackSize);
+      const fallbackSize =
+        coercePositiveSize(info?.fileSize ?? info?.size ?? asset.fileSize ?? asset.size) ??
+        (await resolveNullableFileSize(asset, info));
+      const dedupKey = createAssetDedupKey(asset, info, fallbackSize);
       if (seenAssetKeys.has(dedupKey)) {
         continue;
       }
@@ -413,21 +458,21 @@ const scanMediaAssets = async (settings, options = {}) => {
         fileName: fileName || `media-${asset.id}`,
         originalFileName: fileName || `media-${asset.id}`,
         original_file_name: fileName || `media-${asset.id}`,
-        mimeType: getAssetMimeType(asset) || getMimeType(asset),
-        content_type: getAssetMimeType(asset) || getMimeType(asset),
-        type: getAssetMimeType(asset) || getMimeType(asset),
+        mimeType: getAssetMimeType(asset, info) || getMimeType(asset),
+        content_type: getAssetMimeType(asset, info) || getMimeType(asset),
+        type: getAssetMimeType(asset, info) || getMimeType(asset),
         size: fallbackSize || undefined,
         fileSize: fallbackSize || undefined,
         file_size: fallbackSize || null,
-        duration: Number(asset.duration || 0),
-        mediaType: asset.expectedBackupType || asset.mediaType,
+        duration: Number(info?.duration ?? asset.duration ?? 0),
+        mediaType: asset.expectedBackupType || info?.mediaType || asset.mediaType,
         kind: asset.expectedBackupType,
         dedup_key: dedupKey,
         dedupKey,
-        creationTime: asset.creationTime,
-        modificationTime: asset.modificationTime,
-        width: asset.width,
-        height: asset.height,
+        creationTime: info?.creationTime ?? asset.creationTime,
+        modificationTime: info?.modificationTime ?? asset.modificationTime,
+        width: info?.width ?? asset.width,
+        height: info?.height ?? asset.height,
         scan_discovered_at: discoveredAt,
       });
     } catch (error) {
@@ -487,6 +532,11 @@ const getAssetTypeStats = (assets) => {
 };
 
 export const backupAutoSyncService = {
+  subscribeSettings: (listener) => {
+    settingsListeners.add(listener);
+    return () => settingsListeners.delete(listener);
+  },
+
   getSettings: async () => {
     const raw = await AsyncStorage.getItem(SETTINGS_KEY);
     return mergeSettings(raw ? JSON.parse(raw) : null);
@@ -499,8 +549,6 @@ export const backupAutoSyncService = {
     });
 
     if (updates?.enabled === false) {
-      stopRequested = true;
-      isRunning = false;
       await backupQueueMetaStore.merge({
         last_autosync_running: false,
         last_autosync_phase: "stopped",
@@ -510,7 +558,6 @@ export const backupAutoSyncService = {
     }
 
     if (updates?.enabled === true) {
-      stopRequested = false;
       await backupQueueMetaStore.merge({
         last_autosync_phase: "idle",
         last_autosync_error: "",
@@ -519,20 +566,17 @@ export const backupAutoSyncService = {
     }
 
     await AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify(nextSettings));
+    notifySettingsListeners(nextSettings);
     return nextSettings;
   },
 
   stopNow: async () => {
-    stopRequested = true;
-    isRunning = false;
+    const nextSettings = {
+      ...(await backupAutoSyncService.getSettings()),
+      enabled: false,
+    };
 
-    await AsyncStorage.setItem(
-      SETTINGS_KEY,
-      JSON.stringify({
-        ...(await backupAutoSyncService.getSettings()),
-        enabled: false,
-      })
-    );
+    await AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify(nextSettings));
 
     await backupQueueMetaStore.merge({
       last_autosync_running: false,
@@ -542,11 +586,11 @@ export const backupAutoSyncService = {
       stop_requested: true,
     });
 
+    notifySettingsListeners(nextSettings);
     return { stopped: true, skippedReason: STOPPED_REASON };
   },
 
   startNow: async () => {
-    stopRequested = false;
     await backupQueueMetaStore.merge({
       stop_requested: false,
     });

@@ -97,28 +97,10 @@ const getPreviewSource = (item, token) => {
 };
 
 
-const getBackupItemIdentity = (item = {}) => {
-  const candidates = [
-    item.id,
-    item.upload_id || item.uploadId,
-    item.sha256_hash || item.sha256Hash,
-    item.local_uri || item.localUri || item.uri,
-    item.file_path || item.filePath,
-    item.original_file_name || item.originalFileName || item.file_name || item.fileName || item.name,
-    `${item.file_name || item.fileName || item.name || ""}:${item.file_size || item.fileSize || item.size || 0}:${item.content_type || item.contentType || item.mimeType || ""}`,
-  ];
-
-  return String(candidates.find(Boolean) || "");
-};
-
-  
-
-
-
-
-export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
+export default function BackupDashboardScreen({ navigation, route, onOpenMenu }) {
   const { authToken } = useAuth();
   const { viewerProfile } = useProfile();
+  const openedFromBackupSettings = Boolean(route?.params?.fromBackupSettings);
   const [meta, setMeta] = useState({});
   const [recentItems, setRecentItems] = useState([]);
   const [activeQueueItems, setActiveQueueItems] = useState([]);
@@ -256,7 +238,17 @@ export default function BackupDashboardScreen({ navigation, onOpenMenu }) {
     <View style={styles.container}>
       <AppHeader
         title="Backup Dashboard"
-        onMenuPress={onOpenMenu ? onOpenMenu : () => navigation.goBack()}
+        leftIcon={openedFromBackupSettings ? "chevron-back" : "menu"}
+        onMenuPress={
+          openedFromBackupSettings
+            ? () => {
+                navigation.setParams?.({ fromBackupSettings: false });
+                navigation.navigate("BackupSettings");
+              }
+            : onOpenMenu
+              ? onOpenMenu
+              : () => navigation.goBack()
+        }
         onProfilePress={() => navigation.navigate("Profile")}
         avatarUri={viewerProfile.image}
         avatarName={viewerProfile.name}

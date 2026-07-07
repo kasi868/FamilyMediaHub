@@ -1,7 +1,9 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import * as MediaLibrary from "expo-media-library";
 import { AppState, Platform } from "react-native";
 import { backupAutoSyncService } from "../services/backupAutoSyncService";
 import { backupBackgroundTask } from "../services/backupBackgroundTask";
+import { backupQueueStore } from "../services/backupQueueStore";
 import { logError, logEvent } from "../utils/logger";
 import {
   ensureRegisteredDevice,
@@ -10,15 +12,32 @@ import {
 } from "../utils/deviceRegistration";
 
 const SYNC_INTERVAL_MINUTES = 15;
+const MEDIA_CHANGE_SYNC_DELAY_MS = 2500;
+const FAILED_UPLOAD_RETRY_DELAY_MS = 30000;
 export function useBackupAutoSync({ authToken, currentUser, parentDevices, refreshDevices, loadDeviceChildren }) {
   const intervalRef = useRef(null);
+  const mediaChangeTimerRef = useRef(null);
+  const failedRetryTimerRef = useRef(null);
+  const mediaSubscriptionRef = useRef(null);
   const deviceRegistrationRef = useRef(false);
   const latestContextRef = useRef(null);
+  const appStateRef = useRef(AppState.currentState);
+  const runInFlightRef = useRef(false);
+  const pendingRunReasonRef = useRef("");
+  const [settingsVersion, setSettingsVersion] = useState(0);
   const deviceId = useMemo(
     () => getRegisteredDeviceId(currentUser, parentDevices),
     [currentUser, parentDevices]
   );
   const childId = useMemo(() => getLoggedInChildId(currentUser), [currentUser]);
+
+  useEffect(() => {
+    const unsubscribe = backupAutoSyncService.subscribeSettings?.(() => {
+      setSettingsVersion((version) => version + 1);
+    });
+
+    return () => unsubscribe?.();
+  }, []);
 
   // Effect to start and stop the auto-sync process based on auth state and settings.
   useEffect(() => {
@@ -31,36 +50,134 @@ export function useBackupAutoSync({ authToken, currentUser, parentDevices, refre
       }
     };
 
-    const stopAutoSync = async () => {
-      logEvent("[useBackupAutoSync] Stopping auto-sync timer and background task.");
+    const stopMediaWatcher = () => {
+      if (mediaChangeTimerRef.current) {
+        clearTimeout(mediaChangeTimerRef.current);
+        mediaChangeTimerRef.current = null;
+      }
+
+      mediaSubscriptionRef.current?.remove?.();
+      mediaSubscriptionRef.current = null;
+    };
+
+    const stopFailedRetryTimer = () => {
+      if (failedRetryTimerRef.current) {
+        clearTimeout(failedRetryTimerRef.current);
+        failedRetryTimerRef.current = null;
+      }
+    };
+
+    const stopScheduler = async () => {
+      logEvent("[useBackupAutoSync] Stopping auto-sync scheduler.");
       stopTimer();
+      stopMediaWatcher();
+      stopFailedRetryTimer();
       latestContextRef.current = null;
-      await backupAutoSyncService.stopNow().catch(() => {});
       await backupBackgroundTask.saveContext(null).catch(() => {});
       await backupBackgroundTask.unregister().catch(() => {});
     };
 
-    const run = async () => {
+    const run = async (reason = "periodic") => {
       if (!latestContextRef.current) {
         return;
       }
+
+      if (runInFlightRef.current) {
+        pendingRunReasonRef.current = reason;
+        return;
+      }
+
       const enabled = await backupAutoSyncService.isEnabled().catch(() => false);
 
       if (!enabled) {
         logEvent("[NATIVE_CRASH_CANDIDATE]", {
           phase: "backup_autosync_disabled",
         });
-        await stopAutoSync();
+        await stopScheduler();
         return;
       }
-      logEvent("[useBackupAutoSync] Running periodic sync check.");
-      await backupAutoSyncService.runOnce(latestContextRef.current).catch((error) => {
-        logError("[NATIVE_CRASH_CANDIDATE]", error, {
-          phase: "backup_autosync_run_once",
-          platform: Platform.OS,
-          context: latestContextRef.current ? 'present' : 'missing',
+
+      runInFlightRef.current = true;
+
+      try {
+        logEvent("[useBackupAutoSync] Running sync check.", { reason });
+        await backupAutoSyncService.runOnce(latestContextRef.current).catch((error) => {
+          logError("[NATIVE_CRASH_CANDIDATE]", error, {
+            phase: "backup_autosync_run_once",
+            platform: Platform.OS,
+            context: latestContextRef.current ? 'present' : 'missing',
+            reason,
+          });
         });
-      });
+
+        const stats = await backupQueueStore.getQueueStats().catch(() => null);
+        if (
+          reason !== "failed_upload_retry" &&
+          appStateRef.current === "active" &&
+          Number(stats?.failed || 0) > 0 &&
+          !failedRetryTimerRef.current
+        ) {
+          failedRetryTimerRef.current = setTimeout(() => {
+            failedRetryTimerRef.current = null;
+            run("failed_upload_retry");
+          }, FAILED_UPLOAD_RETRY_DELAY_MS);
+        }
+      } finally {
+        runInFlightRef.current = false;
+
+        if (pendingRunReasonRef.current && appStateRef.current === "active") {
+          const pendingReason = pendingRunReasonRef.current;
+          pendingRunReasonRef.current = "";
+          setTimeout(() => run(pendingReason), MEDIA_CHANGE_SYNC_DELAY_MS);
+        }
+      }
+    };
+
+    const scheduleMediaChangeSync = (event) => {
+      if (!latestContextRef.current || appStateRef.current !== "active") {
+        return;
+      }
+
+      const insertedAssets = Array.isArray(event?.insertedAssets) ? event.insertedAssets : [];
+      const updatedAssets = Array.isArray(event?.updatedAssets) ? event.updatedAssets : [];
+      const changedAssets = [...insertedAssets, ...updatedAssets];
+      const mediaTypes = latestContextRef.current?.settings?.mediaTypes || [];
+      const shouldSync =
+        changedAssets.length === 0 ||
+        changedAssets.some((asset) => {
+          const mediaType = String(asset?.mediaType || "").toLowerCase();
+          return (
+            (mediaType === "photo" && mediaTypes.includes("photo")) ||
+            (mediaType === "video" && mediaTypes.includes("video"))
+          );
+        });
+
+      if (!shouldSync) {
+        return;
+      }
+
+      if (mediaChangeTimerRef.current) {
+        clearTimeout(mediaChangeTimerRef.current);
+      }
+
+      mediaChangeTimerRef.current = setTimeout(() => {
+        mediaChangeTimerRef.current = null;
+        run("media_library_changed");
+      }, MEDIA_CHANGE_SYNC_DELAY_MS);
+    };
+
+    const startMediaWatcher = () => {
+      if (!MediaLibrary?.addListener || mediaSubscriptionRef.current) {
+        return;
+      }
+
+      const mediaTypes = latestContextRef.current?.settings?.mediaTypes || [];
+      if (!mediaTypes.includes("photo") && !mediaTypes.includes("video")) {
+        return;
+      }
+
+      mediaSubscriptionRef.current = MediaLibrary.addListener(scheduleMediaChangeSync);
+      logEvent("[useBackupAutoSync] Media library watcher started.");
     };
 
     const ensureDeviceId = async () => {
@@ -84,6 +201,8 @@ export function useBackupAutoSync({ authToken, currentUser, parentDevices, refre
 
     const start = async () => {
       stopTimer();
+      stopMediaWatcher();
+      stopFailedRetryTimer();
 
       if (!authToken || !currentUser) {
         latestContextRef.current = null;
@@ -101,13 +220,21 @@ export function useBackupAutoSync({ authToken, currentUser, parentDevices, refre
         platform: Platform.OS,
       });
 
-      if (!isMounted || !settings.enabled) {
-        await stopAutoSync();
+      if (!isMounted) {
+        return;
+      }
+
+      if (!settings.enabled) {
+        await stopScheduler();
         return;
       }
 
       // Ensure device is registered before proceeding.
       const resolvedDeviceId = await ensureDeviceId();
+
+      if (!isMounted) {
+        return;
+      }
 
       if (!resolvedDeviceId) {
         latestContextRef.current = null;
@@ -118,8 +245,12 @@ export function useBackupAutoSync({ authToken, currentUser, parentDevices, refre
 
       const stillEnabled = await backupAutoSyncService.isEnabled().catch(() => false);
 
-      if (!isMounted || !stillEnabled) {
-        await stopAutoSync();
+      if (!isMounted) {
+        return;
+      }
+
+      if (!stillEnabled) {
+        await stopScheduler();
         return;
       }
 
@@ -141,15 +272,19 @@ export function useBackupAutoSync({ authToken, currentUser, parentDevices, refre
       });
 
       // Run once immediately on start.
-      await run();
+      await run("startup");
+
+      startMediaWatcher();
 
       intervalRef.current = setInterval(
-        run,
+        () => run("interval"),
         SYNC_INTERVAL_MINUTES * 60 * 1000
       );
     };
 
     const subscription = AppState.addEventListener("change", async (state) => {
+      appStateRef.current = state;
+
       if (state !== "active") {
         return;
       }
@@ -157,7 +292,7 @@ export function useBackupAutoSync({ authToken, currentUser, parentDevices, refre
       const enabled = await backupAutoSyncService.isEnabled().catch(() => false);
 
       if (!enabled) {
-        await stopAutoSync();
+        await stopScheduler();
         return;
       }
 
@@ -169,7 +304,9 @@ export function useBackupAutoSync({ authToken, currentUser, parentDevices, refre
     return () => {
       isMounted = false;
       stopTimer();
+      stopMediaWatcher();
+      stopFailedRetryTimer();
       subscription.remove();
     };
-  }, [authToken, childId, currentUser, deviceId, loadDeviceChildren, parentDevices, refreshDevices]);
+  }, [authToken, childId, currentUser, deviceId, loadDeviceChildren, parentDevices, refreshDevices, settingsVersion]);
 }

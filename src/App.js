@@ -114,6 +114,7 @@ function BackendGate({ children }) {
   const [message, setMessage] = React.useState("Scanning this Network for device...");
   const [progress, setProgress] = React.useState({ checked: 0, total: 254 });
   const [networkDetails, setNetworkDetails] = React.useState({ ipAddress: "", subnet: "" });
+  const [hasConnectedBackend, setHasConnectedBackend] = React.useState(false);
 
   const runDiscovery = React.useCallback(async () => {
     setStatus("scanning");
@@ -128,6 +129,7 @@ function BackendGate({ children }) {
 
       if (result.baseUrl) {
         setStatus("found");
+        setHasConnectedBackend(true);
         setMessage("");
       } else {
         setStatus("not-found");
@@ -151,6 +153,7 @@ function BackendGate({ children }) {
       (result) => {
         if (result?.baseUrl) {
           setStatus("found");
+          setHasConnectedBackend(true);
           setMessage("");
         } else {
           setStatus("not-found");
@@ -173,8 +176,20 @@ function BackendGate({ children }) {
     return unsubscribe;
   }, [runDiscovery]);
 
-  if (status === "found") {
-    return children;
+  if (hasConnectedBackend) {
+    return (
+      <View style={styles.appWithReconnect}>
+        {children}
+        {status === "found" ? null : (
+          <View pointerEvents="none" style={styles.reconnectBanner}>
+            <ActivityIndicator size="small" color="#5A23E5" />
+            <Text style={styles.reconnectText}>
+              {status === "scanning" ? "Checking LAN connection..." : "Using last device. Reconnecting..."}
+            </Text>
+          </View>
+        )}
+      </View>
+    );
   }
 
   return (
@@ -263,6 +278,29 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     paddingHorizontal: 24,
     backgroundColor: "#FCF9FF",
+  },
+  appWithReconnect: {
+    flex: 1,
+  },
+  reconnectBanner: {
+    position: "absolute",
+    top: 14,
+    alignSelf: "center",
+    maxWidth: "88%",
+    minHeight: 38,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#FFFFFF",
+    borderWidth: 1,
+    borderColor: "#F2EAFF",
+  },
+  reconnectText: {
+    color: "#5F5488",
+    fontSize: 12,
+    fontWeight: "700",
   },
   backendCard: {
     width: "100%",

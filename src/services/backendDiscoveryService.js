@@ -13,9 +13,11 @@ const EXPECTED_SERVICE = "my-backend";
 const REQUEST_TIMEOUT_MS = 1500;
 const SCAN_BATCH_SIZE = 16;
 const CONFIGURED_BASE_URL = String(API_BASE_URL || "").replace(/\/+$/, "");
+const NETWORK_RESCAN_DEBOUNCE_MS = 2500;
 
 let activeBaseUrl = null;
 let activeSubnet = null;
+let networkRescanTimer = null;
 const listeners = new Set();
 
 const notifyListeners = () => {
@@ -145,7 +147,7 @@ const scanSubnet = async (subnetPrefix, onProgress) => {
   return null;
 };
 
-export const discoverBackend = async ({ force = false, onProgress } = {}) => {
+export const discoverBackend = async ({ force = false, onProgress, keepExistingOnFailure = false } = {}) => {
   if (CONFIGURED_BASE_URL) {
     const found = await checkBackend(CONFIGURED_BASE_URL);
     await setActiveBackend(found ? CONFIGURED_BASE_URL : null, found ? "configured" : null);
@@ -163,6 +165,16 @@ export const discoverBackend = async ({ force = false, onProgress } = {}) => {
   const subnetPrefix = getSubnetPrefix(ipAddress);
 
   if (!subnetPrefix) {
+    if (keepExistingOnFailure && activeBaseUrl) {
+      return {
+        baseUrl: activeBaseUrl,
+        ipAddress,
+        subnet: activeSubnet,
+        status: "stale",
+        message: "Keeping last connected device while network settles",
+      };
+    }
+
     await setActiveBackend(null, null);
     return {
       baseUrl: null,
@@ -171,6 +183,19 @@ export const discoverBackend = async ({ force = false, onProgress } = {}) => {
       status: "not-found",
       message: "Device not found on this Network",
     };
+  }
+
+  if (activeBaseUrl && (!force || activeSubnet === subnetPrefix)) {
+    const isStillReachable = await checkBackend(activeBaseUrl);
+
+    if (isStillReachable) {
+      return {
+        baseUrl: activeBaseUrl,
+        ipAddress,
+        subnet: activeSubnet || subnetPrefix,
+        status: "found",
+      };
+    }
   }
 
   if (!force && activeBaseUrl && activeSubnet === subnetPrefix) {
@@ -183,6 +208,17 @@ export const discoverBackend = async ({ force = false, onProgress } = {}) => {
   }
 
   const foundBaseUrl = await scanSubnet(subnetPrefix, onProgress);
+
+  if (!foundBaseUrl && keepExistingOnFailure && activeBaseUrl) {
+    return {
+      baseUrl: activeBaseUrl,
+      ipAddress,
+      subnet: activeSubnet || subnetPrefix,
+      status: "stale",
+      message: "Keeping last connected device while network settles",
+    };
+  }
+
   await setActiveBackend(foundBaseUrl, foundBaseUrl ? subnetPrefix : null);
 
   return {
@@ -195,9 +231,18 @@ export const discoverBackend = async ({ force = false, onProgress } = {}) => {
 };
 
 export const watchBackendNetworkChanges = (onChange, onScanning, onProgress) => {
-  const subscription = Network.addNetworkStateListener?.(() => {
-    onScanning?.();
-    discoverBackend({ force: true, onProgress })
+  const subscription = Network.addNetworkStateListener?.((networkState) => {
+    if (networkState?.isConnected === false) {
+      return;
+    }
+
+    if (networkRescanTimer) {
+      clearTimeout(networkRescanTimer);
+    }
+
+    networkRescanTimer = setTimeout(() => {
+      onScanning?.();
+      discoverBackend({ force: true, onProgress, keepExistingOnFailure: true })
       .then(onChange)
       .catch(() => {
         onChange?.({
@@ -207,7 +252,14 @@ export const watchBackendNetworkChanges = (onChange, onScanning, onProgress) => 
           message: "Device not found on this Network",
         });
       });
+    }, NETWORK_RESCAN_DEBOUNCE_MS);
   });
 
-  return () => subscription?.remove?.();
+  return () => {
+    if (networkRescanTimer) {
+      clearTimeout(networkRescanTimer);
+      networkRescanTimer = null;
+    }
+    subscription?.remove?.();
+  };
 };

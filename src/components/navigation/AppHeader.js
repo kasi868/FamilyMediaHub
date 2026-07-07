@@ -12,6 +12,7 @@ import logo from "../../../assets/logo.png";
 const AppHeader = ({
   title,
   onMenuPress,
+  leftIcon = "menu",
   onProfilePress,
   avatarUri,
   avatarName,
@@ -36,7 +37,7 @@ const AppHeader = ({
       {/* Left Cluster */}
       <View style={styles.leftCluster}>
         <TouchableOpacity style={styles.headerButton} onPress={onMenuPress} activeOpacity={0.82}>
-          <Ionicons name="menu" size={24} color={theme.primary} />
+          <Ionicons name={leftIcon} size={24} color={theme.primary} />
         </TouchableOpacity>
       </View>
 

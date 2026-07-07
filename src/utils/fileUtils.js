@@ -24,6 +24,9 @@ const getExtension = (uri, fallback = "bin") => {
 
 const fileSystemCompat = FileSystem;
 
+const stripFileUriFragment = (uri) =>
+  typeof uri === "string" && uri.startsWith("file://") ? uri.split("#")[0] : uri;
+
 const getCacheUri = (filename) => {
   const directory = fileSystemCompat?.cacheDirectory || fileSystemCompat?.documentDirectory || "";
   return `${directory}${filename}`;
@@ -75,22 +78,24 @@ const ensureFileUri = (uri) => {
     return uri;
   }
 
+  const normalizedUri = stripFileUriFragment(uri);
+
   if (
-    uri.startsWith("file://") ||
-    uri.startsWith("content://") ||
-    uri.startsWith("ph://") ||
-    uri.startsWith("http://") ||
-    uri.startsWith("https://") ||
-    uri.startsWith("data:")
+    normalizedUri.startsWith("file://") ||
+    normalizedUri.startsWith("content://") ||
+    normalizedUri.startsWith("ph://") ||
+    normalizedUri.startsWith("http://") ||
+    normalizedUri.startsWith("https://") ||
+    normalizedUri.startsWith("data:")
   ) {
-    return uri;
+    return normalizedUri;
   }
 
-  if (uri.startsWith("/")) {
-    return `file://${uri}`;
+  if (normalizedUri.startsWith("/")) {
+    return `file://${normalizedUri}`;
   }
 
-  return uri;
+  return normalizedUri;
 };
 
 const isAssetUri = (uri) =>
@@ -150,7 +155,7 @@ export const normalizeUploadUri = async (uri, fallbackName) => {
   }
 
   if (uri.startsWith("file://")) {
-    return uri;
+    return stripFileUriFragment(uri);
   }
 
   if (uri.startsWith("content://") || uri.startsWith("ph://") || uri.startsWith("assets-library://")) {
