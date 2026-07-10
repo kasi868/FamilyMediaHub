@@ -18,7 +18,7 @@ import VideoPlayer from '../../components/media/VideoPlayer';
 import { Ionicons } from '@expo/vector-icons';
 import ZoomableMedia from '../../components/media/ZoomableMedia';
 import { ContinueWatchingModal } from '../../components/modals';
-import { getVideoStreamSource, getVideoThumbnailSource } from '../../utils/media';
+import { getMediaSource, getMediaUri, getVideoStreamSource, getVideoThumbnailSource } from '../../utils/media';
 import {
   clearVideoProgress,
   getVideoProgressVideoKey,
@@ -50,7 +50,7 @@ function VideoPage({ item, index, currentIndex, authToken, currentUser, onZoomCh
   const isActive = index === currentIndex;
   const isScreenFocused = useIsFocused();
   const videoSource = React.useMemo(
-    () => (item ? getVideoStreamSource(item, authToken) : null),
+    () => (item ? getVideoStreamSource(item, authToken) || getMediaSource(item, authToken, getMediaUri(item)) : null),
     [authToken, item]
   );
   const currentMediaId = getVideoProgressVideoKey(item);

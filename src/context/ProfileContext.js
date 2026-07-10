@@ -11,6 +11,9 @@ import React, {
 import { InteractionManager } from "react-native";
 import { APP_AVATAR_FALLBACK } from "../config/env";
 import { authService } from "../services/authService";
+import { backupMediaEvents } from "../services/backupMediaEvents";
+import { backupService } from "../services/backupService";
+import { galleryCacheManager } from "../services/gallery/GalleryCacheManager";
 import { mediaService } from "../services/mediaService";
 import { mediaFilterService } from "../services/media/MediaFilterService";
 import { userService } from "../services/userService";
@@ -91,6 +94,7 @@ const ProfileContext = createContext({
   selectedChildId: null,
   canManageMedia: true,
   mediaItems: [],
+  syncState: { media: { items: [], images: [], videos: [], files: [] }, refreshNonce: 0 },
   recycleBinItems: [],
   postLoginRoute: "Welcome",
   isParentAdmin: false,
@@ -108,10 +112,13 @@ const ProfileContext = createContext({
   refreshDevices: async () => {},
   loadDeviceChildren: async () => {},
   loadChildMedia: async () => {},
+  requestGlobalRefresh: async () => {},
   uploadMedia: async () => {},
   cancelMediaUpload: async () => {},
-  moveMediaToRecycleBin: () => {},
-  restoreMediaFromRecycleBin: () => {},
+  loadRecycleBin: async () => {},
+  moveMediaToRecycleBin: async () => {},
+  restoreMediaFromRecycleBin: async () => {},
+  permanentlyDeleteMedia: async () => {},
   selectChild: async () => {},
   selectParentAccount: () => {},
 });
@@ -290,6 +297,34 @@ const sortByDateDesc = (items) =>
 const normalizeMediaResponse = (response) =>
   Array.isArray(response) ? response : response?.items || response?.media || [];
 
+const isCompletedMediaItem = (item) => {
+  const status = String(item?.status || item?.state || "").toUpperCase();
+  return !status || status === "COMPLETE" || status === "SUCCESS";
+};
+
+const loadBackupMedia = async (token, childId = null) => {
+  if (!token) {
+    return [];
+  }
+
+  try {
+    const backups = await backupService.listBackups(token);
+    return normalizeMediaResponse(backups)
+      .filter(isCompletedMediaItem)
+      .filter((item) => {
+        if (!childId) {
+          return true;
+        }
+
+        const itemChildId = item?.child_id ?? item?.childId ?? item?.child_profile_id ?? item?.childProfileId ?? null;
+        return itemChildId === null || String(itemChildId) === String(childId);
+      });
+  } catch (error) {
+    logError("[BACKUP_MEDIA_LIST_FAILED]", error, { childId });
+    return [];
+  }
+};
+
 const getMediaRecycleKey = (item) =>
   String(
     item?.id ??
@@ -346,6 +381,15 @@ const markUserForFirstLoginSetup = (user) => ({
   role: user?.role || "parent_admin",
   is_first_login: true,
 });
+
+const getUserFromProfilesResponse = (response) =>
+  response?.user ||
+  response?.parent ||
+  response?.parent_profile ||
+  response?.parentProfile ||
+  response?.data?.user ||
+  response?.data ||
+  response;
 
 export function ProfileProvider({ children }) {
   const [profile, setProfile] = useState(defaultProfile);
@@ -484,54 +528,18 @@ export function ProfileProvider({ children }) {
     try {
       const me = await authService.getMe(authToken);
       const mergedUser = mergeUserPayload(currentUser, me);
+      const nextChildren = mergeChildren([
+        normalizeChildrenResponse(me),
+        normalizeChildrenResponse(mergedUser),
+      ]);
       applyCurrentUser(mergedUser);
+      setChildrenList(nextChildren);
       await persistSession(authToken, mergedUser);
       return mergedUser;
     } catch (error) {
       return handleProtectedError(error);
     }
   }, [applyCurrentUser, authToken, currentUser, handleProtectedError, persistSession]);
-
-  const requestGlobalRefresh = useCallback(
-    async ({ reason = "upload" } = {}) => {
-      const userIdKey = currentUser?.id ?? "unknown";
-      const childKey = childAccount ? "child" : "parent";
-      const refreshKey = `${userIdKey}:${childKey}:${reason}`;
-      const now = Date.now();
-
-      // Dedupe: ignore identical refresh requests fired repeatedly in a short window.
-      if (globalRefreshLockRef.current.lastKey === refreshKey && now - globalRefreshLockRef.current.lastAt < 1500) {
-        return false;
-      }
-
-      if (globalRefreshLockRef.current.inFlight) {
-        // A refresh is already running; let the latest request be represented by the nonce update below.
-        return false;
-      }
-
-      globalRefreshLockRef.current.inFlight = true;
-      globalRefreshLockRef.current.lastKey = refreshKey;
-      globalRefreshLockRef.current.lastAt = now;
-
-      try {
-        // Trigger media reloads from the central source of truth.
-        await Promise.resolve().then(() => {
-          setGlobalRefreshNonce((n) => n + 1);
-        });
-
-        // Refresh media for the active scope.
-        if (authToken) {
-          const activeChildIdForScope = childAccount ? loggedInChildId : null;
-          await loadChildMedia(activeChildIdForScope).catch(() => {});
-        }
-
-        return true;
-      } finally {
-        globalRefreshLockRef.current.inFlight = false;
-      }
-    },
-    [authToken, childAccount, currentUser?.id, loggedInChildId, loadChildMedia]
-  );
 
   const refreshDevices = useCallback(async () => {
     if (!authToken || !parentAdminReady) {
@@ -587,15 +595,32 @@ export function ProfileProvider({ children }) {
       }
 
       try {
-        const response = await userService.getChildren(parentId, token);
-        const nextChildren = mergeChildren([normalizeChildrenResponse(response)]);
+        const response = await authService.getProfiles(token);
+        const responseUser = getUserFromProfilesResponse(response);
+        const mergedUser = mergeUserPayload(user, responseUser);
+        const nextChildren = mergeChildren([
+          normalizeChildrenResponse(response),
+          normalizeChildrenResponse(mergedUser),
+        ]);
+        applyCurrentUser(mergedUser);
         setChildrenList(nextChildren);
         return nextChildren;
       } catch (error) {
-        return handleProtectedError(error);
+        if (error?.code === "UNAUTHORIZED" || error?.code === "FIRST_LOGIN_INCOMPLETE") {
+          return handleProtectedError(error);
+        }
+
+        try {
+          const response = await userService.getChildren(parentId, token);
+          const nextChildren = mergeChildren([normalizeChildrenResponse(response)]);
+          setChildrenList(nextChildren);
+          return nextChildren;
+        } catch (fallbackError) {
+          return handleProtectedError(fallbackError);
+        }
       }
     },
-    [handleProtectedError]
+    [applyCurrentUser, handleProtectedError]
   );
 
   const refreshChildren = useCallback(
@@ -673,7 +698,7 @@ export function ProfileProvider({ children }) {
         setDeviceChildrenByDevice({});
         await persistSession(response.access_token, resolvedUser);
 
-        if (isParentAdminReady(resolvedUser)) {
+        if (isParentAdminReady(resolvedUser) && !initialChildren.length) {
           await fetchChildrenForUser(resolvedUser, response.access_token);
         }
 
@@ -873,15 +898,38 @@ export function ProfileProvider({ children }) {
     [authToken, handleProtectedError]
   );
 
-  const moveMediaToRecycleBin = useCallback((item) => {
-    const recycleKey = getMediaRecycleKey(item);
-
-    if (!recycleKey) {
-      return;
+  const loadRecycleBin = useCallback(async () => {
+    if (!authToken) {
+      setRecycleBinItems([]);
+      return [];
     }
 
-    const recycledItem = {
+    try {
+      const response = await mediaService.listRecycleBin(authToken);
+      const normalizedItems = normalizeMediaResponse(response);
+      const sortedItems = [...normalizedItems].sort(
+        (first, second) =>
+          new Date(second.deleted_at || second.deletedAt || second.updated_at || second.created_at || 0).getTime() -
+          new Date(first.deleted_at || first.deletedAt || first.updated_at || first.created_at || 0).getTime()
+      );
+      setRecycleBinItems(sortedItems);
+      return sortedItems;
+    } catch (error) {
+      return handleProtectedError(error);
+    }
+  }, [authToken, handleProtectedError]);
+
+  const moveMediaToRecycleBin = useCallback(async (item) => {
+    const recycleKey = getMediaRecycleKey(item);
+    const mediaId = item?.id ?? item?.media_id ?? item?.mediaId;
+
+    if (!recycleKey || !mediaId) {
+      throw new Error("Media id is required to delete this item.");
+    }
+
+    const optimisticItem = {
       ...item,
+      status: "RECYCLED",
       deleted_at: new Date().toISOString(),
     };
 
@@ -889,33 +937,85 @@ export function ProfileProvider({ children }) {
       currentItems.filter((currentItem) => getMediaRecycleKey(currentItem) !== recycleKey)
     );
     setRecycleBinItems((currentItems) => [
-      recycledItem,
+      optimisticItem,
       ...currentItems.filter((currentItem) => getMediaRecycleKey(currentItem) !== recycleKey),
     ]);
-  }, []);
 
-  const restoreMediaFromRecycleBin = useCallback((item) => {
+    try {
+      const recycledItem = await mediaService.moveToRecycleBin(mediaId, authToken);
+      const recycledKey = getMediaRecycleKey(recycledItem) || recycleKey;
+
+      setRecycleBinItems((currentItems) => [
+        recycledItem,
+        ...currentItems.filter((currentItem) => getMediaRecycleKey(currentItem) !== recycledKey),
+      ]);
+      return recycledItem;
+    } catch (error) {
+      setRecycleBinItems((currentItems) =>
+        currentItems.filter((currentItem) => getMediaRecycleKey(currentItem) !== recycleKey)
+      );
+      setMediaItems((currentItems) =>
+        sortByDateDesc([
+          item,
+          ...currentItems.filter((currentItem) => getMediaRecycleKey(currentItem) !== recycleKey),
+        ])
+      );
+      return handleProtectedError(error);
+    }
+  }, [authToken, handleProtectedError]);
+
+  const restoreMediaFromRecycleBin = useCallback(async (item) => {
     const recycleKey = getMediaRecycleKey(item);
+    const mediaId = item?.id ?? item?.media_id ?? item?.mediaId;
 
-    if (!recycleKey) {
-      return;
+    if (!recycleKey || !mediaId) {
+      throw new Error("Media id is required to restore this item.");
     }
 
-    const { deleted_at, ...restoredItem } = item;
+    try {
+      const restoredItem = await mediaService.restoreFromRecycleBin(mediaId, authToken);
+      const restoredKey = getMediaRecycleKey(restoredItem) || recycleKey;
 
-    setRecycleBinItems((currentItems) =>
-      currentItems.filter((currentItem) => getMediaRecycleKey(currentItem) !== recycleKey)
-    );
-    setMediaItems((currentItems) =>
-      sortByDateDesc([
-        restoredItem,
-        ...currentItems.filter((currentItem) => getMediaRecycleKey(currentItem) !== recycleKey),
-      ])
-    );
-  }, []);
+      setRecycleBinItems((currentItems) =>
+        currentItems.filter((currentItem) => getMediaRecycleKey(currentItem) !== recycleKey)
+      );
+
+      if (mediaFilterService.isSupported(restoredItem)) {
+        setMediaItems((currentItems) =>
+          sortByDateDesc([
+            restoredItem,
+            ...currentItems.filter((currentItem) => getMediaRecycleKey(currentItem) !== restoredKey),
+          ])
+        );
+      }
+
+      return restoredItem;
+    } catch (error) {
+      return handleProtectedError(error);
+    }
+  }, [authToken, handleProtectedError]);
+
+  const permanentlyDeleteMedia = useCallback(async (item) => {
+    const recycleKey = getMediaRecycleKey(item);
+    const mediaId = item?.id ?? item?.media_id ?? item?.mediaId;
+
+    if (!recycleKey || !mediaId) {
+      throw new Error("Media id is required to permanently delete this item.");
+    }
+
+    try {
+      const response = await mediaService.permanentlyDelete(mediaId, authToken);
+      setRecycleBinItems((currentItems) =>
+        currentItems.filter((currentItem) => getMediaRecycleKey(currentItem) !== recycleKey)
+      );
+      return response;
+    } catch (error) {
+      return handleProtectedError(error);
+    }
+  }, [authToken, handleProtectedError]);
 
   const loadChildMedia = useCallback(
-    async (childId) => {
+    async (childId, options = {}) => {
       if (!authToken) {
         setMediaItems([]);
         return [];
@@ -923,9 +1023,13 @@ export function ProfileProvider({ children }) {
 
       try {
         if (!childId && parentAdminReady) {
-          const parentMedia = normalizeMediaResponse(
-            await mediaService.listMediaForParent(authToken)
-          );
+          const [parentMediaResponse, backupMedia] = await Promise.all([
+            mediaService.listMediaForParent(authToken, undefined, {
+              forceRefresh: options.forceRefresh,
+            }),
+            loadBackupMedia(authToken),
+          ]);
+          const parentMedia = normalizeMediaResponse(parentMediaResponse);
 
           let familyChildren = childrenListRef.current;
 
@@ -943,7 +1047,9 @@ export function ProfileProvider({ children }) {
             familyChildren
               .filter((child) => child?.id !== undefined && child?.id !== null)
               .map(async (child) => {
-                const childMedia = await mediaService.listMediaForChild(child.id, authToken);
+                const childMedia = await mediaService.listMediaForChild(child.id, authToken, undefined, {
+                  forceRefresh: options.forceRefresh,
+                });
                 return normalizeMediaResponse(childMedia).map((item) => ({
                   ...item,
                   child_id: item?.child_id ?? child.id,
@@ -951,15 +1057,22 @@ export function ProfileProvider({ children }) {
               })
           );
 
-          const normalizedMedia = mediaFilterService.filterSupported(mergeMediaItems([parentMedia, ...childMediaGroups]));
+          const normalizedMedia = mediaFilterService.filterSupported(mergeMediaItems([parentMedia, backupMedia, ...childMediaGroups]));
           setMediaItems(sortByDateDesc(normalizedMedia));
           return normalizedMedia;
         }
 
-        const media = childId
-          ? await mediaService.listMediaForChild(childId, authToken)
-          : await mediaService.listMediaForParent(authToken);
-        const normalizedMedia = mediaFilterService.filterSupported(normalizeMediaResponse(media));
+        const [media, backupMedia] = await Promise.all([
+          childId
+            ? mediaService.listMediaForChild(childId, authToken, undefined, {
+                forceRefresh: options.forceRefresh,
+              })
+            : mediaService.listMediaForParent(authToken, undefined, {
+                forceRefresh: options.forceRefresh,
+              }),
+          loadBackupMedia(authToken, childId),
+        ]);
+        const normalizedMedia = mediaFilterService.filterSupported(mergeMediaItems([normalizeMediaResponse(media), backupMedia]));
         setMediaItems(sortByDateDesc(normalizedMedia));
         return normalizedMedia;
       } catch (error) {
@@ -968,6 +1081,75 @@ export function ProfileProvider({ children }) {
     },
     [authToken, currentUser, handleProtectedError, parentAdminReady]
   );
+
+  const requestGlobalRefresh = useCallback(
+    async ({ reason = "upload" } = {}) => {
+      const userIdKey = currentUser?.id ?? "unknown";
+      const childKey = childAccount ? "child" : "parent";
+      const refreshKey = `${userIdKey}:${childKey}:${reason}`;
+      const now = Date.now();
+
+      // Dedupe identical refresh requests fired repeatedly in a short window.
+      if (globalRefreshLockRef.current.lastKey === refreshKey && now - globalRefreshLockRef.current.lastAt < 1500) {
+        return false;
+      }
+
+      if (globalRefreshLockRef.current.inFlight) {
+        return false;
+      }
+
+      globalRefreshLockRef.current.inFlight = true;
+      globalRefreshLockRef.current.lastKey = refreshKey;
+      globalRefreshLockRef.current.lastAt = now;
+
+      try {
+        mediaService.clearCache();
+        galleryCacheManager.clear();
+        setGlobalRefreshNonce((n) => n + 1);
+
+        if (authToken) {
+          const activeChildIdForScope = childAccount ? loggedInChildId : null;
+          await loadChildMedia(activeChildIdForScope, { forceRefresh: true }).catch(() => {});
+          await loadRecycleBin().catch(() => {});
+        }
+
+        return true;
+      } finally {
+        globalRefreshLockRef.current.inFlight = false;
+      }
+    },
+    [authToken, childAccount, currentUser?.id, loadChildMedia, loadRecycleBin, loggedInChildId]
+  );
+
+  useEffect(() => {
+    if (!authToken) {
+      return undefined;
+    }
+
+    let refreshTimer = null;
+    const refreshAfterBackupCompletion = () => {
+      requestGlobalRefresh({ reason: "backup_completed" }).catch((error) => {
+        logError("[BACKUP_MEDIA_REFRESH_FAILED]", error, {
+          userId: currentUser?.id,
+        });
+      });
+    };
+    const unsubscribe = backupMediaEvents.subscribeCompleted(() => {
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+      }
+
+      refreshTimer = setTimeout(refreshAfterBackupCompletion, 800);
+    });
+
+    return () => {
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+      }
+
+      unsubscribe();
+    };
+  }, [authToken, currentUser?.id, requestGlobalRefresh]);
 
   const selectChild = useCallback(
     async (childId) => {
@@ -984,8 +1166,10 @@ export function ProfileProvider({ children }) {
           setSelectedParentView(null);
           if (authToken && parentAdminReady) {
             await loadChildMedia(null).catch(() => {});
+            await loadRecycleBin().catch(() => {});
           } else if (!authToken) {
             setMediaItems([]);
+            setRecycleBinItems([]);
           }
           return null;
         }
@@ -1017,6 +1201,7 @@ export function ProfileProvider({ children }) {
           });
           if (authToken) {
             await loadChildMedia(childId);
+            await loadRecycleBin().catch(() => {});
           }
           return ownChild;
         }
@@ -1041,6 +1226,7 @@ export function ProfileProvider({ children }) {
             )
           );
           await loadChildMedia(parentAdminReady ? null : childId);
+          await loadRecycleBin().catch(() => {});
           return child;
         } catch (error) {
           await handleProtectedError(error);
@@ -1057,6 +1243,7 @@ export function ProfileProvider({ children }) {
       currentUser,
       handleProtectedError,
       loadChildMedia,
+      loadRecycleBin,
       loggedInChildId,
       parentAdminReady,
     ]
@@ -1075,14 +1262,16 @@ export function ProfileProvider({ children }) {
       setSelectedParentView(currentUser);
       if (authToken) {
         await loadChildMedia(null).catch(() => {});
+        await loadRecycleBin().catch(() => {});
       } else {
         setMediaItems([]);
+        setRecycleBinItems([]);
       }
       return currentUser;
     } finally {
       setIsSubmitting(false);
     }
-  }, [authToken, currentUser, loadChildMedia, parentAdminReady]);
+  }, [authToken, currentUser, loadChildMedia, loadRecycleBin, parentAdminReady]);
 
   useEffect(() => {
     let isMounted = true;
@@ -1108,16 +1297,22 @@ export function ProfileProvider({ children }) {
         }
 
         let mergedUser = parsedUser;
+        let restoredChildren = [];
 
         try {
           const me = await authService.getMe(storedToken);
           mergedUser = mergeUserPayload(parsedUser, me);
+          restoredChildren = mergeChildren([
+            normalizeChildrenResponse(me),
+            normalizeChildrenResponse(mergedUser),
+          ]);
         } catch (error) {
           if (error?.code !== "FIRST_LOGIN_INCOMPLETE") {
             throw error;
           }
 
           mergedUser = markUserForFirstLoginSetup(parsedUser);
+          restoredChildren = mergeChildren([normalizeChildrenResponse(parsedUser)]);
         }
 
         if (!isMounted) {
@@ -1125,6 +1320,7 @@ export function ProfileProvider({ children }) {
         }
 
         applyCurrentUser(mergedUser);
+        setChildrenList(restoredChildren);
         await persistSession(storedToken, mergedUser);
       } catch (error) {
         if (isMounted) {
@@ -1190,6 +1386,7 @@ export function ProfileProvider({ children }) {
         }
 
         loadChildMedia(null).catch(() => {});
+        loadRecycleBin().catch(() => {});
         refreshChildren().catch(() => {});
         refreshDevices().catch(() => {});
       });
@@ -1211,6 +1408,7 @@ export function ProfileProvider({ children }) {
     currentUser,
     loggedInChildId,
     loadChildMedia,
+    loadRecycleBin,
     parentAdminReady,
     refreshChildren,
     refreshDevices,
@@ -1218,46 +1416,64 @@ export function ProfileProvider({ children }) {
   ]);
 
   const value = useMemo(
-    () => ({
-      profile,
-      viewerProfile,
-      authToken,
-      currentUser,
-      selectedChild,
-      selectedParentView,
-      isAuthenticated: Boolean(authToken && currentUser),
-      isBootstrapping,
-      isSubmitting,
-      children: childrenList,
-      parentDevices,
-      deviceChildrenByDevice,
-      selectedChildId,
-      canManageMedia,
-      mediaItems,
-      recycleBinItems,
-      postLoginRoute,
-      isParentAdmin: parentAdmin,
-      isParentAdminReady: parentAdminReady,
-      isChildAccount: childAccount,
-      requiresFirstLoginSetup: firstLoginRequired,
-      updateProfile,
-      login,
-      logout,
-      refreshSession,
-      completeFirstLogin,
-      createChild,
-      updateOwnChildProfile,
-      refreshChildren,
-      refreshDevices,
-      loadDeviceChildren,
-      loadChildMedia,
-      uploadMedia,
-      cancelMediaUpload,
-      moveMediaToRecycleBin,
-      restoreMediaFromRecycleBin,
-      selectChild,
-      selectParentAccount,
-    }),
+    () => {
+      const mediaImages = mediaFilterService.filterByType(mediaItems, "images");
+      const mediaVideos = mediaFilterService.filterByType(mediaItems, "videos");
+      const mediaFiles = mediaFilterService.filterByType(mediaItems, "files");
+
+      return {
+        profile,
+        viewerProfile,
+        authToken,
+        currentUser,
+        selectedChild,
+        selectedParentView,
+        isAuthenticated: Boolean(authToken && currentUser),
+        isBootstrapping,
+        isSubmitting,
+        children: childrenList,
+        parentDevices,
+        deviceChildrenByDevice,
+        selectedChildId,
+        canManageMedia,
+        mediaItems,
+        syncState: {
+          media: {
+            items: mediaItems,
+            images: mediaImages,
+            videos: mediaVideos,
+            files: mediaFiles,
+          },
+          refreshNonce: globalRefreshNonce,
+        },
+        recycleBinItems,
+        postLoginRoute,
+        isParentAdmin: parentAdmin,
+        isParentAdminReady: parentAdminReady,
+        isChildAccount: childAccount,
+        requiresFirstLoginSetup: firstLoginRequired,
+        updateProfile,
+        login,
+        logout,
+        refreshSession,
+        completeFirstLogin,
+        createChild,
+        updateOwnChildProfile,
+        refreshChildren,
+        refreshDevices,
+        loadDeviceChildren,
+        loadChildMedia,
+        requestGlobalRefresh,
+        uploadMedia,
+        cancelMediaUpload,
+        loadRecycleBin,
+        moveMediaToRecycleBin,
+        restoreMediaFromRecycleBin,
+        permanentlyDeleteMedia,
+        selectChild,
+        selectParentAccount,
+      };
+    },
     [
       authToken,
       canManageMedia,
@@ -1268,10 +1484,12 @@ export function ProfileProvider({ children }) {
       currentUser,
       deviceChildrenByDevice,
       firstLoginRequired,
+      globalRefreshNonce,
       isBootstrapping,
       isSubmitting,
       loadChildMedia,
       loadDeviceChildren,
+      loadRecycleBin,
       login,
       logout,
       mediaItems,
@@ -1279,11 +1497,13 @@ export function ProfileProvider({ children }) {
       parentAdmin,
       parentAdminReady,
       parentDevices,
+      permanentlyDeleteMedia,
       postLoginRoute,
       profile,
       recycleBinItems,
       refreshChildren,
       refreshDevices,
+      requestGlobalRefresh,
       refreshSession,
       restoreMediaFromRecycleBin,
       selectChild,

@@ -2,6 +2,7 @@ import React, { useEffect } from "react";
 import { ActivityIndicator, StyleSheet, Text, View } from "react-native";
 import { FamilyHeroIllustration } from "../../components/auth/FlowPrimitives";
 import { useProfile } from "../../context/ProfileContext";
+import { getDefaultAuthenticatedRoute } from "../../utils/auth";
 import { logEvent } from "../../utils/logger";
 
 /**
@@ -21,8 +22,8 @@ import { logEvent } from "../../utils/logger";
  *    - Sets isBootstrapping = false when done
  * 4. SplashScreen waits for isBootstrapping = false
  * 5. Routes based on isAuthenticated:
- *    - ✅ Valid session → MainTabs (authenticated area)
- *    - ❌ No session or invalid → Welcome (login)
+ *    - Valid session -> profile picker / first-login setup
+ *    - No session or invalid -> profile picker
  */
 export default function SplashScreen({ navigation }) {
   const { isBootstrapping, isAuthenticated, currentUser } = useProfile();
@@ -46,14 +47,14 @@ export default function SplashScreen({ navigation }) {
       username: currentUser?.username,
     });
 
-    let targetRoute = "Welcome"; // Default: show login
+    let targetRoute = "AuthProfile"; // Default: show profile picker
 
     if (isAuthenticated && currentUser?.id) {
-      // Valid session exists - go to main app
-      targetRoute = "MainTabs";
-      logEvent("[NAVIGATE_HOME]", { from: "SplashScreen" });
+      // Valid session exists - continue through the normal auth/profile flow.
+      targetRoute = getDefaultAuthenticatedRoute(currentUser);
+      logEvent("[NAVIGATE_AUTHENTICATED_ROUTE]", { from: "SplashScreen", targetRoute });
     } else {
-      // No session or invalid - go to login
+      // No session or invalid - show profile picker with sign-in option.
       logEvent("[NAVIGATE_LOGIN]", { from: "SplashScreen" });
     }
 

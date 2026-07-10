@@ -1,11 +1,9 @@
 import React from "react";
 import {
-  ActivityIndicator,
   Alert,
   BackHandler,
   StyleSheet,
   Text,
-  TouchableOpacity,
   View,
 } from "react-native";
 import {
@@ -45,6 +43,31 @@ function BackupAutoSyncController() {
 }
 
 const navigationRef = React.createRef();
+
+function SilentBackendDiscoveryController() {
+  React.useEffect(() => {
+    let isMounted = true;
+
+    discoverBackend({ keepExistingOnFailure: true }).catch((error) => {
+      if (isMounted) {
+        logError("[BACKEND_DISCOVERY_FAILED]", error, { phase: "startup" });
+      }
+    });
+
+    const unsubscribe = watchBackendNetworkChanges(
+      () => {},
+      () => {},
+      undefined
+    );
+
+    return () => {
+      isMounted = false;
+      unsubscribe?.();
+    };
+  }, []);
+
+  return null;
+}
 
 function ThemedNavigation() {
   const { theme } = useTheme();
@@ -109,121 +132,6 @@ class AppErrorBoundary extends React.Component {
   }
 }
 
-function BackendGate({ children }) {
-  const [status, setStatus] = React.useState("scanning");
-  const [message, setMessage] = React.useState("Scanning this Network for device...");
-  const [progress, setProgress] = React.useState({ checked: 0, total: 254 });
-  const [networkDetails, setNetworkDetails] = React.useState({ ipAddress: "", subnet: "" });
-  const [hasConnectedBackend, setHasConnectedBackend] = React.useState(false);
-
-  const runDiscovery = React.useCallback(async () => {
-    setStatus("scanning");
-    setMessage("Scanning this Network for device...");
-    setProgress({ checked: 0, total: 254 });
-
-    try {
-      const result = await discoverBackend({
-        force: true,
-        onProgress: (nextProgress) => setProgress(nextProgress),
-      });
-
-      if (result.baseUrl) {
-        setStatus("found");
-        setHasConnectedBackend(true);
-        setMessage("");
-      } else {
-        setStatus("not-found");
-        setMessage(result.message || "Device not found on this Network");
-      }
-
-      setNetworkDetails({
-        ipAddress: result.ipAddress || "",
-        subnet: result.subnet || "",
-      });
-    } catch {
-      setStatus("not-found");
-      setMessage("Device not found on this Network");
-    }
-  }, []);
-
-  React.useEffect(() => {
-    runDiscovery();
-
-    const unsubscribe = watchBackendNetworkChanges(
-      (result) => {
-        if (result?.baseUrl) {
-          setStatus("found");
-          setHasConnectedBackend(true);
-          setMessage("");
-        } else {
-          setStatus("not-found");
-          setMessage("Device not found on this Network");
-        }
-
-        setNetworkDetails({
-          ipAddress: result?.ipAddress || "",
-          subnet: result?.subnet || "",
-        });
-      },
-      () => {
-        setStatus("scanning");
-        setMessage("Network changed. Scanning again...");
-        setProgress({ checked: 0, total: 254 });
-      },
-      (nextProgress) => setProgress(nextProgress)
-    );
-
-    return unsubscribe;
-  }, [runDiscovery]);
-
-  if (hasConnectedBackend) {
-    return (
-      <View style={styles.appWithReconnect}>
-        {children}
-        {status === "found" ? null : (
-          <View pointerEvents="none" style={styles.reconnectBanner}>
-            <ActivityIndicator size="small" color="#5A23E5" />
-            <Text style={styles.reconnectText}>
-              {status === "scanning" ? "Checking LAN connection..." : "Using last device. Reconnecting..."}
-            </Text>
-          </View>
-        )}
-      </View>
-    );
-  }
-
-  return (
-    <View style={styles.backendGate}>
-      <View style={styles.backendCard}>
-        {status === "scanning" ? (
-          <ActivityIndicator size="large" color="#5A23E5" />
-        ) : null}
-        <Text style={styles.backendTitle}>
-          {status === "scanning" ? "Finding device" : "Device not found on this Network"}
-        </Text>
-        <Text style={styles.backendMessage}>
-          {status === "scanning"
-            ? `${message} ${Math.min(progress.checked || 0, progress.total || 254)}/${
-                progress.total || 254
-              }`
-            : message}
-        </Text>
-        {networkDetails.ipAddress || progress.subnet ? (
-          <Text style={styles.backendDetails}>
-            Phone IP: {networkDetails.ipAddress || "checking..."}{"\n"}
-            Scanning: {networkDetails.subnet || progress.subnet || "checking..."}.1-254:8000
-          </Text>
-        ) : null}
-        {status === "not-found" ? (
-          <TouchableOpacity style={styles.retryButton} onPress={runDiscovery} activeOpacity={0.85}>
-            <Text style={styles.retryButtonText}>Scan Again</Text>
-          </TouchableOpacity>
-        ) : null}
-      </View>
-    </View>
-  );
-}
-
 export default function App() {
   const exitBackPressRef = React.useRef(0);
 
@@ -258,12 +166,11 @@ export default function App() {
       <SafeAreaProvider>
         <AppErrorBoundary>
           <ThemeProvider>
-            <BackendGate>
-              <ProfileProvider>
-                <BackupAutoSyncController />
-                <ThemedNavigation />
-              </ProfileProvider>
-            </BackendGate>
+            <ProfileProvider>
+              <SilentBackendDiscoveryController />
+              <BackupAutoSyncController />
+              <ThemedNavigation />
+            </ProfileProvider>
           </ThemeProvider>
         </AppErrorBoundary>
       </SafeAreaProvider>
@@ -278,29 +185,6 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     paddingHorizontal: 24,
     backgroundColor: "#FCF9FF",
-  },
-  appWithReconnect: {
-    flex: 1,
-  },
-  reconnectBanner: {
-    position: "absolute",
-    top: 14,
-    alignSelf: "center",
-    maxWidth: "88%",
-    minHeight: 38,
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    backgroundColor: "#FFFFFF",
-    borderWidth: 1,
-    borderColor: "#F2EAFF",
-  },
-  reconnectText: {
-    color: "#5F5488",
-    fontSize: 12,
-    fontWeight: "700",
   },
   backendCard: {
     width: "100%",
@@ -326,25 +210,5 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 19,
     textAlign: "center",
-  },
-  backendDetails: {
-    marginTop: 10,
-    color: "#5F5488",
-    fontSize: 12,
-    lineHeight: 18,
-    textAlign: "center",
-  },
-  retryButton: {
-    minHeight: 44,
-    borderRadius: 12,
-    paddingHorizontal: 18,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "#5A23E5",
-  },
-  retryButtonText: {
-    color: "#FFFFFF",
-    fontSize: 14,
-    fontWeight: "800",
   },
 });

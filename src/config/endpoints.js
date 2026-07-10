@@ -3,6 +3,9 @@
     register: "/auth/register",
     login: "/auth/login",
     me: "/auth/me",
+    profiles: "/auth/profiles",
+    publicProfilePicker: (familyCode) =>
+      `/auth/public-profile-picker?family_code=${encodeURIComponent(familyCode)}`,
     sendFirstLoginOtp: "/auth/first-login/send-otp",
     verifyFirstLoginOtp: "/auth/first-login/verify-otp",
     completeFirstLogin: "/auth/first-login/complete",
@@ -38,8 +41,17 @@
       `/users/media/video/${encodeURIComponent(mediaId)}/stream`,
     videoThumbnail: (mediaId) =>
       `/users/media/video/${encodeURIComponent(mediaId)}/thumbnail`,
+    file: (mediaId) =>
+      `/users/media/${encodeURIComponent(mediaId)}/file`,
     videoProgress: (videoKey) =>
       `/users/media/video-progress/${encodeURIComponent(videoKey)}`,
+    recycleBin: "/users/media/recycle-bin",
+    moveToRecycleBin: (mediaId) =>
+      `/users/media/${encodeURIComponent(mediaId)}`,
+    restoreFromRecycleBin: (mediaId) =>
+      `/users/media/${encodeURIComponent(mediaId)}/restore`,
+    permanentlyDelete: (mediaId) =>
+      `/users/media/${encodeURIComponent(mediaId)}/permanent`,
     listForParent: (category) =>
       `/users/media/parent${category ? `?category=${encodeURIComponent(category)}` : ""}`,
     listForChild: (childId, category) =>

@@ -24,6 +24,7 @@ import {
   SecondaryAction,
   SectionTitle,
 } from "../../components/auth/FlowPrimitives";
+import { FAMILY_PROFILE_PICKER_CODE } from "../../config/env";
 import { useAuth } from "../../hooks/useAuth";
 import { authService } from "../../services/authService";
 import { isChildAccount, isParentAdminReady } from "../../utils/auth";
@@ -64,6 +65,52 @@ const uniqueProfiles = (profiles = []) => {
   });
 };
 
+const getProfileName = (item, fallback = "Profile") =>
+  item?.name ||
+  item?.full_name ||
+  item?.fullName ||
+  item?.username ||
+  fallback;
+
+const getProfileImage = (item) =>
+  item?.avatar_url ||
+  item?.avatarUrl ||
+  item?.profile_image ||
+  item?.profileImage ||
+  item?.image ||
+  "";
+
+const toPickerProfile = (item, { isParent = false, fallbackRole = "Member" } = {}) => ({
+  id: item?.id ?? item?._id ?? item?.username ?? item?.email ?? getProfileName(item),
+  name: getProfileName(item, isParent ? "Admin" : "Member"),
+  role: isParent ? "Owner" : item?.relationship || item?.role || fallbackRole,
+  loginId: item?.username || item?.email || "",
+  image: getProfileImage(item),
+  isParent,
+  isSelf: false,
+});
+
+const normalizePublicPickerProfiles = (response) => {
+  const parent =
+    response?.parent ||
+    response?.user ||
+    response?.data?.parent ||
+    response?.data?.user ||
+    null;
+  const children =
+    response?.children ||
+    response?.data?.children ||
+    parent?.children ||
+    [];
+
+  return uniqueProfiles([
+    ...(parent ? [toPickerProfile(parent, { isParent: true })] : []),
+    ...(Array.isArray(children)
+      ? children.map((child) => toPickerProfile(child, { fallbackRole: "Member" }))
+      : []),
+  ]);
+};
+
 export default function ProfileScreen({ navigation }) {
   const {
     authToken,
@@ -75,10 +122,13 @@ export default function ProfileScreen({ navigation }) {
     login,
     profile,
     refreshChildren,
+    selectChild,
+    selectParentAccount,
   } = useAuth();
   const { width } = useWindowDimensions();
   const [cachedProfiles, setCachedProfiles] = useState([]);
   const [isLoadingCachedProfiles, setIsLoadingCachedProfiles] = useState(true);
+  const [isLoadingPublicProfiles, setIsLoadingPublicProfiles] = useState(false);
   const [selectedGuestProfile, setSelectedGuestProfile] = useState(null);
   const [selectedActionMode, setSelectedActionMode] = useState("open-profile");
   const [guestPassword, setGuestPassword] = useState("");
@@ -91,12 +141,6 @@ export default function ProfileScreen({ navigation }) {
   const [adminPasswordError, setAdminPasswordError] = useState("");
   const [isVerifyingPassword, setIsVerifyingPassword] = useState(false);
   const [showAccessDeniedModal, setShowAccessDeniedModal] = useState(false);
-  const [showParentImportModal, setShowParentImportModal] = useState(false);
-  const [parentLoginId, setParentLoginId] = useState("");
-  const [parentImportPassword, setParentImportPassword] = useState("");
-  const [parentImportPasswordVisible, setParentImportPasswordVisible] = useState(false);
-  const [parentImportError, setParentImportError] = useState("");
-  const [isImportingParent, setIsImportingParent] = useState(false);
   const childUser = isChildAccount(currentUser);
   const parentReady = isParentAdminReady(currentUser);
   const cardWidth = Math.min(84, Math.max(74, (width - 74) / 4));
@@ -134,6 +178,45 @@ export default function ProfileScreen({ navigation }) {
       isMounted = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (isBootstrapping || isAuthenticated || isLoadingCachedProfiles || cachedProfiles.length) {
+      return undefined;
+    }
+
+    let isMounted = true;
+
+    const loadPublicProfiles = async () => {
+      try {
+        setIsLoadingPublicProfiles(true);
+        const response = await authService.getPublicProfilePicker(FAMILY_PROFILE_PICKER_CODE);
+        const publicProfiles = normalizePublicPickerProfiles(response);
+
+        if (!isMounted) {
+          return;
+        }
+
+        setCachedProfiles(publicProfiles);
+        if (publicProfiles.length) {
+          AsyncStorage.setItem(PROFILE_CACHE_KEY, JSON.stringify(publicProfiles)).catch(() => {});
+        }
+      } catch {
+        if (isMounted) {
+          setCachedProfiles([]);
+        }
+      } finally {
+        if (isMounted) {
+          setIsLoadingPublicProfiles(false);
+        }
+      }
+    };
+
+    loadPublicProfiles();
+
+    return () => {
+      isMounted = false;
+    };
+  }, [cachedProfiles.length, isAuthenticated, isBootstrapping, isLoadingCachedProfiles]);
 
   const parentAccount = useMemo(
     () =>
@@ -227,8 +310,7 @@ export default function ProfileScreen({ navigation }) {
   }, [cachedProfiles, familyProfiles, isAuthenticated, parentReady]);
 
   const showCachedProfilesLoader =
-    isBootstrapping || (!isAuthenticated && isLoadingCachedProfiles);
-  const needsParentImport = !isAuthenticated && !cachedProfiles.length;
+    isBootstrapping || (!isAuthenticated && (isLoadingCachedProfiles || isLoadingPublicProfiles));
 
   const adminCandidateProfile = useMemo(
     () =>
@@ -262,54 +344,6 @@ export default function ProfileScreen({ navigation }) {
 
   const getPostLoginRoute = (routeName) =>
     routeName === "FirstLoginSetup" ? "FirstLoginSetup" : "MainTabs";
-
-  const closeParentImportModal = () => {
-    setShowParentImportModal(false);
-    setParentLoginId("");
-    setParentImportPassword("");
-    setParentImportPasswordVisible(false);
-    setParentImportError("");
-  };
-
-  const handleParentImport = async () => {
-    if (!parentLoginId.trim()) {
-      setParentImportError("Parent username or email is required.");
-      return;
-    }
-
-    if (!parentImportPassword.trim()) {
-      setParentImportError("Parent password is required.");
-      return;
-    }
-
-    try {
-      setIsImportingParent(true);
-      setParentImportError("");
-      const response = await login({
-        username: parentLoginId.trim(),
-        password: parentImportPassword.trim(),
-      });
-
-      closeParentImportModal();
-
-      if (response?.route === "FirstLoginSetup") {
-        navigation.reset({
-          index: 0,
-          routes: [{ name: "FirstLoginSetup" }],
-        });
-        return;
-      }
-
-      Alert.alert(
-        "Profiles synced",
-        "The family profiles are now available on this device. Tap the parent profile card to continue into the app."
-      );
-    } catch (error) {
-      setParentImportError(error.message || "Unable to sync the parent profile.");
-    } finally {
-      setIsImportingParent(false);
-    }
-  };
 
   const handleGuestContinue = async () => {
     if (!selectedGuestProfile?.loginId) {
@@ -404,6 +438,24 @@ export default function ProfileScreen({ navigation }) {
       return;
     }
 
+    if (isAuthenticated && (parentReady || item.isSelf)) {
+      try {
+        if (item.isParent) {
+          await selectParentAccount();
+        } else {
+          await selectChild(item.id);
+        }
+
+        navigation.reset({
+          index: 0,
+          routes: [{ name: "MainTabs" }],
+        });
+      } catch (error) {
+        Alert.alert("Unable to open profile", error.message || "Please try again.");
+      }
+      return;
+    }
+
     setSelectedGuestProfile(item);
     // Default action mode is open-profile
     setSelectedActionMode("open-profile"); 
@@ -455,15 +507,6 @@ export default function ProfileScreen({ navigation }) {
               </>
             )}
           </TouchableOpacity>
-        ) : needsParentImport ? (
-          <TouchableOpacity
-            activeOpacity={0.85}
-            onPress={() => setShowParentImportModal(true)}
-            style={styles.editPill}
-          >
-            <Text style={styles.editPillText}>Import Parent</Text>
-            <Ionicons name="cloud-download-outline" size={12} color="#6E4CDE" />
-          </TouchableOpacity>
         ) : null}
       </View>
 
@@ -472,7 +515,7 @@ export default function ProfileScreen({ navigation }) {
           <ActivityIndicator size="small" color="#5A23E5" />
           <Text style={styles.loadingStateTitle}>Loading family profiles</Text>
           <Text style={styles.loadingStateText}>
-            Checking this device for the saved parent and child profiles.
+            Checking the database for parent and child profiles.
           </Text>
         </FlowCard>
       ) : visibleProfiles.length ? (
@@ -518,83 +561,20 @@ export default function ProfileScreen({ navigation }) {
         </View>
       ) : (
         <FlowCard style={styles.emptyStateCard}>
-          <Text style={styles.emptyStateTitle}>No saved family profiles yet</Text>
+          <Text style={styles.emptyStateTitle}>No profiles available</Text>
           <Text style={styles.emptyStateText}>
-            Import the parent account once on this device. After that, the parent and child
-            profiles will appear here whenever the app starts.
+            No family profiles were returned for this app family code.
           </Text>
-          <PrimaryAction
-            label="Import Parent Profile"
-            onPress={() => setShowParentImportModal(true)}
-            icon="cloud-download-outline"
-          />
         </FlowCard>
       )}
 
       <InfoBanner
         text={
           isAuthenticated
-            ? "Tap any parent or child profile, enter the password, and then the app will open that account."
-            : needsParentImport
-            ? "Import the parent account once on this device. After that, the saved parent profiles will open from this screen directly."
+            ? "Tap any parent or child profile to open it."
             : "Tap the saved parent profile, enter the password, and continue into the app."
         }
       />
-
-      <Modal visible={showParentImportModal} transparent animationType="fade">
-        <View style={styles.modalOverlay}>
-          <KeyboardAvoidingView
-            behavior={Platform.OS === "ios" ? "padding" : "height"}
-            style={styles.modalKeyboardWrap}
-          >
-            <FlowCard style={styles.modalCard}>
-              <View style={styles.modalIllustrationWrap}>
-                <FamilyHeroIllustration />
-              </View>
-              <Text style={styles.modalTitle}>Import Parent Profile</Text>
-              <Text style={styles.modalSubtitle}>
-                Use the parent account once to load the saved family profiles from the database to
-                this device. After that, this screen becomes your main entry flow.
-              </Text>
-              <FlowInput
-                value={parentLoginId}
-                onChangeText={(value) => {
-                  setParentLoginId(value);
-                  if (parentImportError) {
-                    setParentImportError("");
-                  }
-                }}
-                placeholder="Enter parent username or email"
-                icon="person-outline"
-                autoCapitalize="none"
-                autoCorrect={false}
-              />
-              <FlowInput
-                value={parentImportPassword}
-                onChangeText={(value) => {
-                  setParentImportPassword(value);
-                  if (parentImportError) {
-                    setParentImportError("");
-                  }
-                }}
-                placeholder="Enter parent password"
-                icon="lock-closed-outline"
-                secureTextEntry
-                secureVisible={parentImportPasswordVisible}
-                onToggleSecure={() => setParentImportPasswordVisible((current) => !current)}
-                error={parentImportError}
-              />
-              <PrimaryAction
-                label="Import Profiles"
-                onPress={handleParentImport}
-                loading={isImportingParent}
-                icon="cloud-download-outline"
-              />
-              <SecondaryAction label="Cancel" onPress={closeParentImportModal} />
-            </FlowCard>
-          </KeyboardAvoidingView>
-        </View>
-      </Modal>
 
       <Modal visible={Boolean(selectedGuestProfile)} transparent animationType="fade">
         <View style={styles.modalOverlay}>

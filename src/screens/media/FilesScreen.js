@@ -24,6 +24,7 @@ import ThemedAvatar from "../../components/common/ThemedAvatar";
 import FileViewer from "../../components/media/FileViewer";
 import ImageViewer from "../../components/media/ImageViewer";
 import MediaViewer from "../../components/media/MediaViewer";
+import PdfThumbnail from "../../components/media/PdfThumbnail";
 import AppHeader from "../../components/navigation/AppHeader";
 import {
   SearchFilterBar,
@@ -420,7 +421,7 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
       return;
     }
 
-    if (openCategory === "pdf" || openCategory === "txt") {
+    if (openCategory === "pdf" || openCategory === "txt" || Platform.OS === "ios") {
       setSelectedFile(item);
       return;
     }
@@ -434,6 +435,7 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
       const contentType = getContentType(item);
       const isImage = !isSvgFile(item) && (contentType.startsWith("image/") || isImageExtension(fileName));
       const isVideo = contentType.startsWith("video/") || isVideoExtension(fileName);
+      const isPdf = getFileOpenCategory(item) === "pdf";
       const itemId = String(item.id);
       const isSelected = selectedIds.has(itemId);
 
@@ -462,6 +464,8 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
               <CachedImage source={getAuthenticatedFileSource(item)} style={styles.previewContent} resizeMode="cover" />
             ) : isVideo ? (
               <VideoThumbnail item={item} style={styles.previewContent} small />
+            ) : isPdf ? (
+              <PdfThumbnail uri={getFileUri(item)} token={authToken} style={styles.previewContent} />
             ) : (
               <View style={[styles.iconLarge, { backgroundColor: getFileTone(fileName, contentType).bg }]}>
                 <Ionicons
@@ -519,9 +523,9 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
         columnWrapperStyle={isGridView ? styles.gridRow : null}
         contentContainerStyle={styles.listContent}
         estimatedItemSize={160}
-        initialNumToRender={3}
-        maxToRenderPerBatch={3}
-        windowSize={5}
+        initialNumToRender={8}
+        maxToRenderPerBatch={8}
+        windowSize={7}
         removeClippedSubviews
         refreshControl={
           <RefreshControl

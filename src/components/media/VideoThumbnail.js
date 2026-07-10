@@ -32,10 +32,29 @@ export default function VideoThumbnail({
   const [remoteThumbLoadFailed, setRemoteThumbLoadFailed] = useState(false);
 
   useEffect(() => {
-    let isMounted = true;
     setRemoteThumbLoadFailed(false);
+  }, [remoteThumbSource?.uri, item?.id]);
 
-    getOrCreateVideoThumbnailUri(item, null, { token: authToken }).then((uri) => {
+  useEffect(() => {
+    let isMounted = true;
+
+    if (remoteThumbSource?.uri && !remoteThumbLoadFailed) {
+      setGeneratedThumb(null);
+      return () => {
+        isMounted = false;
+      };
+    }
+
+    if (!item) {
+      return () => {
+        isMounted = false;
+      };
+    }
+
+    getOrCreateVideoThumbnailUri(item, null, {
+      token: authToken,
+      allowRemoteDownload: remoteThumbLoadFailed,
+    }).then((uri) => {
       if (!isMounted) return;
       setGeneratedThumb((current) => (current === uri ? current : uri));
     });
@@ -43,7 +62,7 @@ export default function VideoThumbnail({
     return () => {
       isMounted = false;
     };
-  }, [item, remoteThumbSource?.uri, authToken]);
+  }, [item, remoteThumbSource?.uri, remoteThumbLoadFailed, authToken]);
 
   const displaySource =
     generatedThumb

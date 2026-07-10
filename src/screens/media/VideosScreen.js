@@ -442,9 +442,9 @@ export default function VideosScreen({ navigation, onOpenMenu }) {
         data={groupedVideos}
         keyExtractor={getVideoSectionKey}
         contentContainerStyle={styles.listContent}
-        initialNumToRender={3}
-        maxToRenderPerBatch={3}
-        windowSize={5}
+        initialNumToRender={6}
+        maxToRenderPerBatch={6}
+        windowSize={7}
         estimatedItemSize={260}
         refreshControl={
           <RefreshControl

@@ -1,7 +1,7 @@
-import React, { useCallback, useMemo } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Alert,
-  FlatList,
+  SectionList,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -10,18 +10,25 @@ import {
 import { Ionicons } from "@expo/vector-icons";
 import AppHeader from "../../components/navigation/AppHeader";
 import CachedImage from "../../components/media/CachedImage";
+import MediaViewer from "../../components/media/MediaViewer";
 import VideoThumbnail from "../../components/media/VideoThumbnail";
 import { useProfile } from "../../context/ProfileContext";
 import { useTheme } from "../../context/ThemeContext";
 import { SCREEN_HORIZONTAL_PADDING } from "../../theme/spacing";
 import { getMediaSource, getMediaUri } from "../../utils/media";
 
+const RECYCLE_GRID_COLUMNS = 3;
+const GRID_GAP = 3;
+
 const getNormalizedCategory = (item) => {
-  if (item?.category === "images" || item?.content_type?.startsWith("image/")) {
+  const category = String(item?.category || "").toLowerCase();
+  const contentType = String(item?.content_type || item?.file_type || item?.mime_type || "").toLowerCase();
+
+  if (category === "images" || category === "image" || contentType.startsWith("image/")) {
     return "image";
   }
 
-  if (item?.category === "videos" || item?.content_type?.startsWith("video/")) {
+  if (category === "videos" || category === "video" || contentType.startsWith("video/")) {
     return "video";
   }
 
@@ -31,6 +38,8 @@ const getNormalizedCategory = (item) => {
 const getRecycleItemKey = (item, index) => {
   const stablePart =
     item?.id ??
+    item?.storage_path ??
+    item?.recycle_storage_path ??
     item?.file_path ??
     item?.previewUri ??
     item?.stored_file_name ??
@@ -40,8 +49,40 @@ const getRecycleItemKey = (item, index) => {
   return `recycle-${stablePart}-${index}`;
 };
 
-const formatDeletedDate = (dateString) => {
-  const date = new Date(dateString || Date.now());
+const getRecycleRowKey = (row, index) =>
+  `recycle-row-${row.map((item) => getRecycleItemKey(item, 0)).join("-") || index}`;
+
+const appendCacheBuster = (uri, item) => {
+  if (!uri || !/^https?:\/\//i.test(String(uri))) {
+    return uri;
+  }
+
+  const version =
+    item?.deleted_at ||
+    item?.deletedAt ||
+    item?.updated_at ||
+    item?.storage_path ||
+    item?.file_path ||
+    Date.now();
+  const separator = uri.includes("?") ? "&" : "?";
+  return `${uri}${separator}recycle_v=${encodeURIComponent(String(version))}`;
+};
+
+const getDeletedTimestamp = (item) => {
+  const date = new Date(
+    item?.deleted_at ||
+      item?.deletedAt ||
+      item?.updated_at ||
+      item?.uploaded_at ||
+      item?.created_at ||
+      Date.now()
+  );
+
+  return Number.isNaN(date.getTime()) ? Date.now() : date.getTime();
+};
+
+const formatDeletedDate = (item) => {
+  const date = new Date(getDeletedTimestamp(item));
 
   if (Number.isNaN(date.getTime())) {
     return "Recently deleted";
@@ -54,26 +95,144 @@ const formatDeletedDate = (dateString) => {
   });
 };
 
-export default function RecycleBinScreen({ navigation, onOpenMenu }) {
-  const { viewerProfile, authToken, recycleBinItems = [], canManageMedia, restoreMediaFromRecycleBin } = useProfile();
-  const { theme } = useTheme();
+const formatSectionTitle = (timestamp) => {
+  const date = new Date(timestamp);
+  const today = new Date();
+  const yesterday = new Date();
+  yesterday.setDate(today.getDate() - 1);
 
-  const items = useMemo(
+  const isSameDay = (left, right) =>
+    left.getFullYear() === right.getFullYear() &&
+    left.getMonth() === right.getMonth() &&
+    left.getDate() === right.getDate();
+
+  if (isSameDay(date, today)) {
+    return "Today";
+  }
+
+  if (isSameDay(date, yesterday)) {
+    return "Yesterday";
+  }
+
+  return date.toLocaleDateString(undefined, {
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+  });
+};
+
+const buildDateSections = (items) => {
+  const sectionMap = new Map();
+
+  items.forEach((item) => {
+    const timestamp = getDeletedTimestamp(item);
+    const date = new Date(timestamp);
+    const key = `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+    const existing = sectionMap.get(key) || {
+      title: formatSectionTitle(timestamp),
+      timestamp,
+      data: [],
+    };
+
+    existing.data.push(item);
+    existing.timestamp = Math.max(existing.timestamp, timestamp);
+    sectionMap.set(key, existing);
+  });
+
+  return Array.from(sectionMap.values())
+    .map((section) => ({
+      ...section,
+      data: section.data
+        .sort((first, second) => getDeletedTimestamp(second) - getDeletedTimestamp(first))
+        .reduce((rows, item, index) => {
+          if (index % RECYCLE_GRID_COLUMNS === 0) {
+            rows.push([]);
+          }
+          rows[rows.length - 1].push(item);
+          return rows;
+        }, []),
+    }))
+    .sort((first, second) => second.timestamp - first.timestamp);
+};
+
+function RecycleImagePreview({ item, source }) {
+  const [loadFailed, setLoadFailed] = useState(false);
+
+  useEffect(() => {
+    setLoadFailed(false);
+  }, [source?.uri, item?.id]);
+
+  if (!source?.uri || loadFailed) {
+    return (
+      <View style={[styles.preview, styles.filePreview]}>
+        <Ionicons name="image-outline" size={26} color="#2563EB" />
+      </View>
+    );
+  }
+
+  return (
+    <CachedImage
+      source={source}
+      style={styles.preview}
+      contentFit="cover"
+      cachePolicy="none"
+      onError={() => setLoadFailed(true)}
+    />
+  );
+}
+
+export default function RecycleBinScreen({ navigation, onOpenMenu }) {
+  const {
+    viewerProfile,
+    authToken,
+    recycleBinItems = [],
+    canManageMedia,
+    loadRecycleBin,
+    restoreMediaFromRecycleBin,
+    permanentlyDeleteMedia,
+  } = useProfile();
+  const { theme } = useTheme();
+  const [viewerVisible, setViewerVisible] = useState(false);
+  const [viewerIndex, setViewerIndex] = useState(0);
+
+  useEffect(() => {
+    if (authToken) {
+      loadRecycleBin().catch((error) => {
+        Alert.alert("Unable to load recycle bin", error?.message || "Please try again.");
+      });
+    }
+  }, [authToken, loadRecycleBin]);
+
+  const sections = useMemo(
     () => {
       const binItems = Array.isArray(recycleBinItems) ? recycleBinItems : [];
-      return [...binItems].sort(
+      const sortedItems = [...binItems].sort(
         (first, second) =>
-          new Date(second.deleted_at || 0).getTime() -
-          new Date(first.deleted_at || 0).getTime()
+          getDeletedTimestamp(second) - getDeletedTimestamp(first)
       );
+      return buildDateSections(sortedItems);
     },
     [recycleBinItems]
   );
 
   const getAuthenticatedSource = useCallback(
-    (item) => getMediaSource(item, authToken),
+    (item) => {
+      const uri = appendCacheBuster(getMediaUri(item), item);
+      return getMediaSource(item, authToken, uri);
+    },
     [authToken]
   );
+
+  const viewerItems = useMemo(
+    () => sections.flatMap((section) => section.data).flat(),
+    [sections]
+  );
+
+  const openViewer = useCallback((item) => {
+    const index = viewerItems.findIndex((currentItem) => getRecycleItemKey(currentItem, 0) === getRecycleItemKey(item, 0));
+    setViewerIndex(index >= 0 ? index : 0);
+    setViewerVisible(true);
+  }, [viewerItems]);
 
   const confirmRestore = useCallback((item) => {
     Alert.alert(
@@ -83,17 +242,40 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
         { text: "Cancel", style: "cancel" },
         {
           text: "Restore",
-          onPress: () => restoreMediaFromRecycleBin(item),
+          onPress: () => {
+            restoreMediaFromRecycleBin(item).catch((error) => {
+              Alert.alert("Unable to restore", error?.message || "Please try again.");
+            });
+          },
         },
       ]
     );
   }, [restoreMediaFromRecycleBin]);
 
+  const confirmPermanentDelete = useCallback((item) => {
+    Alert.alert(
+      "Delete Permanently",
+      "This will permanently delete the item from the server and database. This cannot be undone.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete",
+          style: "destructive",
+          onPress: () => {
+            permanentlyDeleteMedia(item).catch((error) => {
+              Alert.alert("Unable to delete", error?.message || "Please try again.");
+            });
+          },
+        },
+      ]
+    );
+  }, [permanentlyDeleteMedia]);
+
   const renderPreview = useCallback((item) => {
     const category = getNormalizedCategory(item);
 
     if (category === "image") {
-      return <CachedImage source={getAuthenticatedSource(item)} style={styles.preview} />;
+      return <RecycleImagePreview item={item} source={getAuthenticatedSource(item)} />;
     }
 
     if (category === "video") {
@@ -105,34 +287,65 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
         <Ionicons name="document-text" size={24} color="#2563EB" />
       </View>
     );
-  }, []);
+  }, [getAuthenticatedSource]);
 
-  const renderItem = useCallback(({ item }) => {
+  const renderGridItem = useCallback((item) => {
     const category = getNormalizedCategory(item);
+    const itemName =
+      item?.original_file_name ||
+      item?.stored_file_name ||
+      item?.filename ||
+      item?.file_name ||
+      `Deleted ${category}`;
 
     return (
-      <View style={[styles.itemCard, { backgroundColor: theme.card }]}>
-        <View style={styles.previewWrap}>{renderPreview(item)}</View>
-        <View style={styles.itemText}>
-          <Text style={[styles.itemTitle, { color: theme.text }]}>
-            Deleted {category}
-          </Text>
-          <Text style={[styles.itemMeta, { color: theme.subText }]}>
-            {formatDeletedDate(item.deleted_at)}
-          </Text>
-        </View>
+      <View key={getRecycleItemKey(item, 0)} style={styles.gridCell}>
+        <TouchableOpacity
+          style={[styles.gridTile, { backgroundColor: theme.card }]}
+          onPress={() => openViewer(item)}
+          activeOpacity={0.88}
+        >
+          {renderPreview(item)}
+          <View style={styles.tileScrim} />
+          <View style={styles.tileMeta}>
+            <Text style={styles.itemTitle} numberOfLines={1}>
+              {itemName}
+            </Text>
+            <Text style={styles.itemMeta} numberOfLines={1}>
+              {formatDeletedDate(item)}
+            </Text>
+          </View>
+        </TouchableOpacity>
         {canManageMedia ? (
-          <TouchableOpacity
-            style={[styles.restoreButton, { backgroundColor: theme.primary }]}
-            onPress={() => confirmRestore(item)}
-            activeOpacity={0.85}
-          >
-            <Ionicons name="refresh" size={17} color={theme.buttonText} />
-          </TouchableOpacity>
+          <View style={styles.tileActions}>
+            <TouchableOpacity
+              style={[styles.actionButton, { backgroundColor: theme.primary }]}
+              onPress={() => confirmRestore(item)}
+              activeOpacity={0.85}
+            >
+              <Ionicons name="refresh" size={15} color={theme.buttonText} />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.actionButton, styles.deleteButton]}
+              onPress={() => confirmPermanentDelete(item)}
+              activeOpacity={0.85}
+            >
+              <Ionicons name="trash" size={15} color="#FFFFFF" />
+            </TouchableOpacity>
+          </View>
         ) : null}
       </View>
     );
-  }, [canManageMedia, renderPreview, confirmRestore, theme]);
+  }, [canManageMedia, renderPreview, confirmRestore, confirmPermanentDelete, openViewer, theme]);
+
+  const renderRow = useCallback(({ item: row }) => (
+    <View style={styles.gridRow}>
+      {row.map(renderGridItem)}
+      {Array.from({ length: RECYCLE_GRID_COLUMNS - row.length }).map((_, index) => (
+        <View key={`empty-${index}`} style={styles.gridCell} />
+      ))}
+    </View>
+  ), [renderGridItem]);
 
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
@@ -144,11 +357,16 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
         avatarName={viewerProfile?.name}
       />
 
-      <FlatList
-        data={items}
-        keyExtractor={getRecycleItemKey}
+      <SectionList
+        sections={sections}
+        keyExtractor={getRecycleRowKey}
         contentContainerStyle={styles.content}
-        renderItem={renderItem}
+        renderItem={renderRow}
+        renderSectionHeader={({ section }) => (
+          <Text style={[styles.sectionHeader, { color: theme.subText }]}>
+            {section.title}
+          </Text>
+        )}
         ListEmptyComponent={
           <View style={[styles.emptyState, { backgroundColor: theme.card }]}>
             <Ionicons name="trash-outline" size={42} color={theme.primary} />
@@ -158,6 +376,30 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
             </Text>
           </View>
         }
+      />
+
+      <MediaViewer
+        mediaItems={viewerItems}
+        initialIndex={viewerIndex}
+        sourceType="recycle-bin"
+        visible={viewerVisible}
+        onClose={() => setViewerVisible(false)}
+        onRestore={(item) => {
+          restoreMediaFromRecycleBin(item).catch((error) => {
+            Alert.alert("Unable to restore", error?.message || "Please try again.");
+          });
+        }}
+        onDelete={(item) => {
+          permanentlyDeleteMedia(item).catch((error) => {
+            Alert.alert("Unable to delete", error?.message || "Please try again.");
+          });
+        }}
+        deleteLabel="Delete Forever"
+        deleteConfirmTitle="Delete Permanently"
+        deleteConfirmMessage="This will permanently delete the item from the server and database. This cannot be undone."
+        deleteConfirmAction="Delete"
+        getImageSource={getAuthenticatedSource}
+        getImageTitle={(item) => item?.original_file_name || item?.stored_file_name || "Deleted media"}
       />
     </View>
   );
@@ -177,18 +419,25 @@ const styles = StyleSheet.create({
     paddingHorizontal: SCREEN_HORIZONTAL_PADDING,
     paddingBottom: 24,
   },
-  itemCard: {
-    minHeight: 82,
-    borderRadius: 15,
-    padding: 10,
-    marginBottom: 10,
-    flexDirection: "row",
-    alignItems: "center",
+  sectionHeader: {
+    paddingTop: 16,
+    paddingBottom: 8,
+    fontSize: 13,
+    fontWeight: "800",
+    textTransform: "uppercase",
   },
-  previewWrap: {
-    width: 62,
-    height: 62,
-    borderRadius: 12,
+  gridRow: {
+    flexDirection: "row",
+    gap: GRID_GAP,
+    marginBottom: GRID_GAP,
+  },
+  gridCell: {
+    flex: 1,
+    minWidth: 0,
+  },
+  gridTile: {
+    aspectRatio: 1,
+    borderRadius: 6,
     overflow: "hidden",
     backgroundColor: "#E5E7EB",
   },
@@ -201,26 +450,43 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     backgroundColor: "#DBEAFE",
   },
-  itemText: {
-    flex: 1,
-    marginLeft: 12,
+  tileScrim: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(0,0,0,0.16)",
+  },
+  tileMeta: {
+    position: "absolute",
+    left: 6,
+    right: 6,
+    bottom: 6,
   },
   itemTitle: {
-    fontSize: 14,
+    color: "#FFFFFF",
+    fontSize: 11,
     fontWeight: "800",
-    textTransform: "capitalize",
   },
   itemMeta: {
-    marginTop: 4,
-    fontSize: 12,
+    marginTop: 2,
+    color: "rgba(255,255,255,0.86)",
+    fontSize: 10,
     fontWeight: "600",
   },
-  restoreButton: {
-    width: 38,
-    height: 38,
-    borderRadius: 12,
+  tileActions: {
+    position: "absolute",
+    top: 5,
+    right: 5,
+    flexDirection: "row",
+    gap: 5,
+  },
+  actionButton: {
+    width: 28,
+    height: 28,
+    borderRadius: 9,
     alignItems: "center",
     justifyContent: "center",
+  },
+  deleteButton: {
+    backgroundColor: "#DC2626",
   },
   emptyState: {
     backgroundColor: "#fff",

@@ -1,9 +1,11 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  Image,
   Linking,
   Modal,
+  NativeModules,
   Platform,
   Share,
   StyleSheet,
@@ -14,24 +16,12 @@ import {
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import * as FileSystem from "expo-file-system/legacy";
+import { WebView } from "react-native-webview";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useProfile } from "../../context/ProfileContext";
 import ZoomableMedia from "./ZoomableMedia";
 import { getReadableSize } from "./MediaDesign";
-
-const DOC_VIEWER_BASE = "https://docs.google.com/gview?embedded=true&url=";
-
-const MIME_TYPES = {
-  pdf: "application/pdf",
-  doc: "application/msword",
-  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  xls: "application/vnd.ms-excel",
-  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-  ppt: "application/vnd.ms-powerpoint",
-  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-  txt: "text/plain",
-  zip: "application/zip",
-  rar: "application/x-rar-compressed",
-};
+import { getCachedMediaUri } from "../../hooks/useCachedMediaUri";
 
 const getFileExtension = (uri) => {
   if (!uri) {
@@ -40,6 +30,16 @@ const getFileExtension = (uri) => {
   const match = String(uri).split("?")[0].match(/\.([^.\/]+)$/);
   return match ? match[1].toLowerCase() : "";
 };
+
+const getFileNameForType = (file, fallbackTitle) =>
+  String(
+    file?.original_file_name ||
+      file?.stored_file_name ||
+      file?.filename ||
+      file?.file_name ||
+      fallbackTitle ||
+      ""
+  );
 
 const getFileTypeCategory = (extension, contentType) => {
   const type = String(contentType || "").toLowerCase();
@@ -59,62 +59,179 @@ const getFileTypeCategory = (extension, contentType) => {
   return "unknown";
 };
 
-const isPreviewableType = (extension, contentType) => {
-  const category = getFileTypeCategory(extension, contentType);
-  return ["pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "txt"].includes(category);
-};
+const sanitizeFileName = (value) =>
+  String(value || "document.pdf").replace(/[^a-zA-Z0-9._-]/g, "_").slice(-100) || "document.pdf";
 
-const getDocumentPreviewUrl = (uri, contentType) => {
-  if (!uri) {
-    return null;
+const ensureFileExtension = (fileName, extension, contentType) => {
+  const safeName = sanitizeFileName(fileName || "document");
+  if (/\.[a-z0-9]{2,8}$/i.test(safeName)) {
+    return safeName;
   }
 
-  const extension = getFileExtension(uri);
-  const normalizedType = String(contentType || "").toLowerCase();
+  if (extension) {
+    return `${safeName}.${extension.replace(/^\./, "")}`;
+  }
 
-  if (!isPreviewableType(extension, normalizedType)) {
-    return null;
+  if (String(contentType || "").toLowerCase().includes("pdf")) {
+    return `${safeName}.pdf`;
+  }
+
+  return safeName;
+};
+
+const withTimeout = (promise, timeoutMs, message) =>
+  Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      setTimeout(() => reject(new Error(message)), timeoutMs);
+    }),
+  ]);
+
+const readPdfAsBase64 = async (uri, token) => {
+  if (!uri) {
+    return "";
+  }
+
+  const localUri = uri.startsWith("http://") || uri.startsWith("https://")
+    ? await withTimeout(
+        getCachedMediaUri(uri, token ? { Authorization: `Bearer ${token}` } : {}),
+        20000,
+        "PDF download timed out."
+      )
+    : uri;
+
+  return FileSystem.readAsStringAsync(localUri, {
+    encoding: FileSystem.EncodingType.Base64,
+  });
+};
+
+const getLocalPdfUri = async (uri, token) => {
+  if (!uri) {
+    return "";
   }
 
   if (uri.startsWith("http://") || uri.startsWith("https://")) {
-    if (extension === "pdf") {
-      return `${DOC_VIEWER_BASE}${encodeURIComponent(uri)}`;
-    }
-    // Google Docs can preview most office documents
-    return `${DOC_VIEWER_BASE}${encodeURIComponent(uri)}`;
+    return withTimeout(
+      getCachedMediaUri(uri, token ? { Authorization: `Bearer ${token}` } : {}),
+      20000,
+      "PDF download timed out."
+    );
   }
 
-  if (extension === "pdf") {
+  return uri;
+};
+
+const getLocalFileUri = async ({ uri, token, fileName, extension, contentType }) => {
+  if (!uri) {
+    return "";
+  }
+
+  if (!uri.startsWith("http://") && !uri.startsWith("https://")) {
     return uri;
   }
 
-  return null;
+  if (!FileSystem.cacheDirectory) {
+    return uri;
+  }
+
+  const safeFileName = ensureFileExtension(fileName, extension, contentType);
+  const target = `${FileSystem.cacheDirectory}open-${Date.now()}-${safeFileName}`;
+  const downloaded = await withTimeout(
+    FileSystem.downloadAsync(uri, target, {
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    }),
+    20000,
+    "File download timed out."
+  );
+
+  return downloaded?.uri || target;
 };
 
-const getPdfPreviewHtml = (base64) => {
+const getPdfPreviewHtml = ({ base64, url, headers = {} } = {}) => {
+  const sourceConfig = base64
+    ? `{ data: base64ToUint8Array(${JSON.stringify(base64)}), disableWorker: true }`
+    : `{ url: ${JSON.stringify(url)}, httpHeaders: ${JSON.stringify(headers)}, disableWorker: true }`;
+
   return `<!DOCTYPE html>
 <html>
   <head>
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <style>body,html{margin:0;padding:0;height:100%;overflow:hidden;background:#000}#pdf-canvas{width:100%;height:100%;}</style>
+    <style>
+      body,html{margin:0;padding:0;min-height:100%;background:#111827;color:#fff;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+      #pages{padding:76px 12px 24px}
+      canvas{display:block;width:100%;height:auto;margin:0 auto 14px;background:#fff;border-radius:8px;box-shadow:0 12px 30px rgba(0,0,0,.28)}
+      #status{position:fixed;top:50%;left:0;right:0;text-align:center;color:#d1d5db;font-size:14px}
+    </style>
   </head>
   <body>
-    <canvas id="pdf-canvas"></canvas>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.122/pdf.min.js"></script>
+    <div id="status">Loading PDF...</div>
+    <div id="pages"></div>
     <script>
-      const data = atob('${base64}');
-      const loadingTask = window.pdfjsLib.getDocument({ data });
-      loadingTask.promise.then(function(pdf) {
-        pdf.getPage(1).then(function(page) {
-          const viewport = page.getViewport({ scale: window.innerWidth / page.getViewport({ scale: 1 }).width });
-          const canvas = document.getElementById('pdf-canvas');
-          canvas.height = viewport.height;
-          canvas.width = viewport.width;
-          const ctx = canvas.getContext('2d');
-          page.render({ canvasContext: ctx, viewport: viewport });
-        });
-      });
+      const pages = document.getElementById("pages");
+      const status = document.getElementById("status");
+      let completed = false;
+
+      function base64ToUint8Array(value) {
+        const raw = atob(value || "");
+        const bytes = new Uint8Array(raw.length);
+        for (let index = 0; index < raw.length; index += 1) {
+          bytes[index] = raw.charCodeAt(index);
+        }
+        return bytes;
+      }
+
+      function notify(type, message) {
+        window.ReactNativeWebView && window.ReactNativeWebView.postMessage(JSON.stringify({ type, message }));
+      }
+
+      function showError(message) {
+        completed = true;
+        status.textContent = message || "Unable to preview this PDF.";
+        notify("pdf_error", status.textContent);
+      }
+
+      async function renderPdf() {
+        try {
+          if (!window.pdfjsLib) {
+            showError("PDF renderer failed to load.");
+            return;
+          }
+
+          window.pdfjsLib.GlobalWorkerOptions.workerSrc = "";
+          const loadingTask = window.pdfjsLib.getDocument(${sourceConfig});
+          const pdf = await loadingTask.promise;
+          status.style.display = "none";
+
+          for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
+            const page = await pdf.getPage(pageNumber);
+            const baseViewport = page.getViewport({ scale: 1 });
+            const scale = Math.max(0.75, (window.innerWidth - 24) / baseViewport.width);
+            const viewport = page.getViewport({ scale });
+            const canvas = document.createElement("canvas");
+            canvas.height = viewport.height;
+            canvas.width = viewport.width;
+            pages.appendChild(canvas);
+            await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+          }
+
+          completed = true;
+          notify("pdf_loaded", "PDF loaded");
+        } catch (error) {
+          showError(error && error.message ? error.message : "Unable to preview this PDF.");
+        }
+      }
+
+      window.onerror = function(message) {
+        showError(String(message || "Unable to preview this PDF."));
+      };
+
+      setTimeout(function() {
+        if (!completed && status.textContent === "Loading PDF...") {
+          showError("PDF preview is taking too long to load.");
+        }
+      }, 15000);
     </script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.122/pdf.min.js" onload="renderPdf()" onerror="showError('PDF renderer failed to load.')"></script>
   </body>
 </html>`;
 };
@@ -173,23 +290,103 @@ export default function FileViewer({
   const canDelete = Boolean(onDelete);
 
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
-  const [downloadProgress, setDownloadProgress] = useState(0);
+  const [pdfPreviewHtml, setPdfPreviewHtml] = useState("");
+  const [pdfPreviewError, setPdfPreviewError] = useState("");
+  const [pdfLocalUri, setPdfLocalUri] = useState("");
+  const [pdfPageUris, setPdfPageUris] = useState([]);
   const { authToken } = useProfile();
+  const insets = useSafeAreaInsets();
 
-  const extension = getFileExtension(fileUri);
+  const extension =
+    getFileExtension(getFileNameForType(file, title)) ||
+    getFileExtension(fileUri);
   const contentType = String(file?.content_type || file?.mime_type || "").toLowerCase();
   const fileCategory = getFileTypeCategory(extension, contentType);
-  const mimeType = MIME_TYPES[extension] || contentType || "application/octet-stream";
+
+  useEffect(() => {
+    let isCancelled = false;
+
+    const preparePdfPreview = async () => {
+      setPdfPreviewError("");
+      setPdfPreviewHtml("");
+      setPdfLocalUri("");
+      setPdfPageUris([]);
+
+      if (!visible || fileCategory !== "pdf" || !fileUri) {
+        return;
+      }
+
+      setIsPreviewLoading(true);
+
+      try {
+        if (Platform.OS === "ios") {
+          const localPdfUri = await getLocalFileUri({
+            uri: fileUri,
+            token: authToken,
+            fileName: title,
+            extension,
+            contentType,
+          });
+
+          if (!isCancelled && localPdfUri) {
+            setPdfLocalUri(localPdfUri);
+            return;
+          }
+        }
+
+        const nativePdfRenderer = NativeModules.FamilyPdfRenderer;
+        if (Platform.OS === "android" && nativePdfRenderer?.render) {
+          const localPdfUri = await getLocalPdfUri(fileUri, authToken);
+          const renderCacheName = sanitizeFileName(`${file?.id || file?.file_path || fileUri}-${title}`);
+          const renderedPages = await nativePdfRenderer.render(localPdfUri, renderCacheName);
+          if (!isCancelled && Array.isArray(renderedPages) && renderedPages.length > 0) {
+            setPdfPageUris(renderedPages);
+            return;
+          }
+        }
+
+        const base64 = await readPdfAsBase64(fileUri, authToken);
+
+        if (!isCancelled) {
+          setPdfPreviewHtml(getPdfPreviewHtml({ base64 }));
+        }
+      } catch (error) {
+        if (!isCancelled) {
+          setPdfPreviewError(error?.message || "Unable to prepare PDF preview.");
+        }
+      } finally {
+        if (!isCancelled) {
+          setIsPreviewLoading(false);
+        }
+      }
+    };
+
+    preparePdfPreview();
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [authToken, contentType, extension, file?.file_path, file?.id, fileCategory, fileUri, title, visible]);
 
   const handleShare = async () => {
     if (!fileUri) return;
 
     try {
       setIsPreviewLoading(true);
+      const localUri =
+        Platform.OS === "ios"
+          ? await getLocalFileUri({
+              uri: fileUri,
+              token: authToken,
+              fileName: title,
+              extension,
+              contentType,
+            })
+          : fileUri;
       await Share.share({
         title,
-        message: fileUri,
-        url: Platform.OS === "ios" ? fileUri : undefined,
+        message: Platform.OS === "ios" ? title : fileUri,
+        url: Platform.OS === "ios" ? localUri : undefined,
       });
     } catch {
       Alert.alert("Share unavailable", "This document could not be shared right now.");
@@ -205,6 +402,28 @@ export default function FileViewer({
     }
 
     try {
+      setIsPreviewLoading(true);
+      if (Platform.OS === "ios") {
+        const localUri = await getLocalFileUri({
+          uri: fileUri,
+          token: authToken,
+          fileName: title,
+          extension,
+          contentType,
+        });
+
+        try {
+          await Linking.openURL(localUri);
+        } catch {
+          await Share.share({
+            title,
+            message: title,
+            url: localUri,
+          });
+        }
+        return;
+      }
+
       const canOpen = await Linking.canOpenURL(fileUri);
       if (!canOpen) {
         throw new Error("Unsupported URL");
@@ -220,6 +439,8 @@ export default function FileViewer({
         fileName: title,
         reason: String(error?.message || "Unable to open URL"),
       });
+    } finally {
+      setIsPreviewLoading(false);
     }
   };
 
@@ -230,11 +451,13 @@ export default function FileViewer({
   };
 
   const iconAndColor = getFileIconAndColor(extension, contentType);
+  const headerHeight = Math.max(insets.top, 18) + 54;
+  const bottomBarHeight = Math.max(insets.bottom, 0) + 82;
 
   return (
     <Modal visible={visible} transparent={false} animationType="fade" onRequestClose={onClose}>
       <View style={styles.container}>
-        <View style={styles.header}>
+        <View style={[styles.header, { height: headerHeight, paddingTop: Math.max(insets.top, 18) }]}>
           <TouchableOpacity style={styles.headerButton} onPress={onClose}>
             <Ionicons name="chevron-back" size={28} color="#fff" />
           </TouchableOpacity>
@@ -248,20 +471,72 @@ export default function FileViewer({
             </Text>
           </View>
 
-          <TouchableOpacity 
-            style={styles.headerButton} 
-            onPress={() => onDelete ? onDelete(file) : handleShare()}>
-            <Ionicons name={onDelete ? "trash-outline" : "share-social-outline"} size={23} color={onDelete ? "#FCA5A5" : "#fff"} />
+          <TouchableOpacity style={styles.headerButton} onPress={handleShare}>
+            <Ionicons name="share-social-outline" size={23} color="#fff" />
           </TouchableOpacity>
         </View>
 
         {isPreviewLoading ? (
-          <View style={[styles.previewContainer, styles.loadingContainer]}>
+          <View style={[styles.previewContainer, styles.loadingContainer, { marginTop: headerHeight, marginBottom: bottomBarHeight }]}>
             <ActivityIndicator size="large" color="#fff" />
             <Text style={styles.loadingText}>Preparing document...</Text>
           </View>
+        ) : fileCategory === "pdf" && pdfPageUris.length > 0 ? (
+          <View style={[styles.previewContainer, { marginTop: headerHeight, marginBottom: bottomBarHeight }]}>
+            <ScrollView
+              contentContainerStyle={styles.pdfPagesContent}
+              showsVerticalScrollIndicator
+            >
+              {pdfPageUris.map((pageUri, pageIndex) => (
+                <Image
+                  key={`${pageUri}-${pageIndex}`}
+                  source={{ uri: pageUri }}
+                  style={styles.pdfPageImage}
+                  resizeMode="contain"
+                />
+              ))}
+            </ScrollView>
+          </View>
+        ) : fileCategory === "pdf" && pdfLocalUri ? (
+          <View style={[styles.previewContainer, { marginTop: headerHeight, marginBottom: bottomBarHeight }]}>
+            <WebView
+              originWhitelist={["*"]}
+              source={{ uri: pdfLocalUri }}
+              style={styles.webview}
+              allowFileAccess
+              allowUniversalAccessFromFileURLs
+              onError={(event) => {
+                setPdfPreviewError(
+                  event?.nativeEvent?.description || "Unable to preview this PDF."
+                );
+                setPdfLocalUri("");
+              }}
+            />
+          </View>
+        ) : fileCategory === "pdf" && pdfPreviewHtml ? (
+          <View style={[styles.previewContainer, { marginTop: headerHeight, marginBottom: bottomBarHeight }]}>
+            <WebView
+              originWhitelist={["*"]}
+              source={{ html: pdfPreviewHtml }}
+              style={styles.webview}
+              javaScriptEnabled
+              domStorageEnabled
+              allowFileAccess
+              allowUniversalAccessFromFileURLs
+              onMessage={(event) => {
+                try {
+                  const payload = JSON.parse(event.nativeEvent.data);
+                  if (payload?.type === "pdf_error") {
+                    setPdfPreviewError(payload.message || "Unable to preview this PDF.");
+                  }
+                } catch {
+                  // Ignore non-JSON webview messages.
+                }
+              }}
+            />
+          </View>
         ) : (
-          <View style={styles.previewContainer}>
+          <View style={[styles.previewContainer, { marginTop: headerHeight, marginBottom: bottomBarHeight }]}>
             <ScrollView
               contentContainerStyle={styles.fallbackContent}
               showsVerticalScrollIndicator={false}
@@ -284,6 +559,10 @@ export default function FileViewer({
                   <Text style={styles.documentTitle} numberOfLines={3}>
                     {title}
                   </Text>
+
+                  {fileCategory === "pdf" && pdfPreviewError ? (
+                    <Text style={styles.previewHint}>{pdfPreviewError}</Text>
+                  ) : null}
 
                   {file && (
                     <>
@@ -329,7 +608,7 @@ export default function FileViewer({
           </View>
         )}
 
-        <View style={styles.actionBar}>
+        <View style={[styles.actionBar, { paddingBottom: Math.max(insets.bottom, 14) }]}>
           <ActionButton icon="open-outline" label="Open With" onPress={handleOpen} />
           <ActionButton icon="download-outline" label="Download" onPress={handleDownload} />
           <ActionButton icon="share-social-outline" label="Share" onPress={handleShare} />
@@ -367,13 +646,17 @@ const styles = StyleSheet.create({
   },
   header: {
     position: "absolute",
-    top: 36,
+    top: 0,
     left: 0,
     right: 0,
-    zIndex: 5,
+    zIndex: 50,
+    elevation: 50,
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 10,
+    backgroundColor: "rgba(0,0,0,0.92)",
+    borderBottomWidth: 1,
+    borderBottomColor: "rgba(255,255,255,0.1)",
   },
   headerButton: {
     width: 42,
@@ -399,8 +682,6 @@ const styles = StyleSheet.create({
   },
   previewContainer: {
     flex: 1,
-    marginTop: 36,
-    marginBottom: 68,
     backgroundColor: "#000",
   },
   fallbackContent: {
@@ -424,6 +705,18 @@ const styles = StyleSheet.create({
   },
   webview: {
     flex: 1,
+  },
+  pdfPagesContent: {
+    paddingTop: 76,
+    paddingBottom: 24,
+    paddingHorizontal: 12,
+  },
+  pdfPageImage: {
+    width: "100%",
+    aspectRatio: 0.707,
+    marginBottom: 14,
+    borderRadius: 8,
+    backgroundColor: "#FFFFFF",
   },
   documentPage: {
     alignItems: "center",
@@ -490,7 +783,7 @@ const styles = StyleSheet.create({
     right: 0,
     flexDirection: "row",
     paddingHorizontal: 12,
-    paddingVertical: 14,
+    paddingTop: 14,
     backgroundColor: "rgba(0,0,0,0.92)",
     borderTopWidth: 1,
     borderTopColor: "rgba(255,255,255,0.1)",

@@ -12,7 +12,7 @@ export class BackgroundSyncManager {
 
   async enable(context) {
     const settings = await this.autoSyncService.updateSettings({
-      enabled: true,
+      autoSyncEnabled: true,
       mediaTypes: context.settings?.mediaTypes || [],
     });
 

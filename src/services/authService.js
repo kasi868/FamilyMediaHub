@@ -19,6 +19,14 @@ export const authService = {
       token,
     }),
 
+  getProfiles: (token) =>
+    apiRequest(ENDPOINTS.auth.profiles, {
+      token,
+    }),
+
+  getPublicProfilePicker: (familyCode) =>
+    apiRequest(ENDPOINTS.auth.publicProfilePicker(familyCode)),
+
   completeFirstLogin: (payload, token) =>
     apiRequest(ENDPOINTS.auth.completeFirstLogin, {
       method: "POST",

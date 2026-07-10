@@ -1,4 +1,5 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import Constants from "expo-constants";
 import * as Network from "expo-network";
 import { API_BASE_URL } from "../config/env";
 
@@ -18,6 +19,7 @@ const NETWORK_RESCAN_DEBOUNCE_MS = 2500;
 let activeBaseUrl = null;
 let activeSubnet = null;
 let networkRescanTimer = null;
+let discoveryPromise = null;
 const listeners = new Set();
 
 const notifyListeners = () => {
@@ -31,14 +33,52 @@ export const subscribeBackendBaseUrl = (listener) => {
 
 export const getCurrentBackendBaseUrl = () => activeBaseUrl;
 
+const getCurrentSubnetPrefix = async () => {
+  const ipAddress = await Network.getIpAddressAsync();
+  return {
+    ipAddress,
+    subnetPrefix: getSubnetPrefix(ipAddress),
+  };
+};
+
 export const getActiveBackendBaseUrl = async () => {
   if (activeBaseUrl) {
     return activeBaseUrl;
   }
 
-  if (CONFIGURED_BASE_URL) {
-    activeBaseUrl = CONFIGURED_BASE_URL;
-    notifyListeners();
+  const storedBaseUrl = await AsyncStorage.getItem(STORAGE_KEYS.baseUrl);
+
+  if (storedBaseUrl) {
+    const storedSubnet = await AsyncStorage.getItem(STORAGE_KEYS.subnet);
+    const { subnetPrefix } = await getCurrentSubnetPrefix();
+
+    if (!storedSubnet || storedSubnet === subnetPrefix) {
+      const isStoredBackendReachable = await checkBackend(storedBaseUrl);
+
+      if (isStoredBackendReachable) {
+        activeBaseUrl = storedBaseUrl;
+        activeSubnet = storedSubnet;
+        notifyListeners();
+        return activeBaseUrl;
+      }
+    }
+
+    await setActiveBackend(null, null);
+  }
+
+  if (!discoveryPromise) {
+    discoveryPromise = discoverBackend({ force: true, keepExistingOnFailure: false })
+      .finally(() => {
+        discoveryPromise = null;
+      });
+  }
+
+  const result = await discoveryPromise;
+  return result?.baseUrl || activeBaseUrl;
+};
+
+export const getCachedBackendBaseUrl = async () => {
+  if (activeBaseUrl) {
     return activeBaseUrl;
   }
 
@@ -46,10 +86,12 @@ export const getActiveBackendBaseUrl = async () => {
 
   if (storedBaseUrl) {
     activeBaseUrl = storedBaseUrl;
+    activeSubnet = await AsyncStorage.getItem(STORAGE_KEYS.subnet);
     notifyListeners();
+    return activeBaseUrl;
   }
 
-  return activeBaseUrl;
+  return null;
 };
 
 const setActiveBackend = async (baseUrl, subnet) => {
@@ -76,6 +118,21 @@ const getSubnetPrefix = (ipAddress) => {
   }
 
   return `${parts[0]}.${parts[1]}.${parts[2]}`;
+};
+
+const getDevelopmentBackendBaseUrl = () => {
+  if (!__DEV__) {
+    return null;
+  }
+
+  const hostUri =
+    Constants.expoConfig?.hostUri ||
+    Constants.manifest2?.extra?.expoClient?.hostUri ||
+    Constants.manifest?.debuggerHost ||
+    Constants.manifest?.hostUri;
+  const host = String(hostUri || "").split(":")[0];
+
+  return host ? `http://${host}:${BACKEND_PORT}` : null;
 };
 
 const fetchJsonWithTimeout = async (url, timeoutMs = REQUEST_TIMEOUT_MS) => {
@@ -205,6 +262,23 @@ export const discoverBackend = async ({ force = false, onProgress, keepExistingO
       subnet: subnetPrefix,
       status: "found",
     };
+  }
+
+  const developmentBaseUrl = getDevelopmentBackendBaseUrl();
+
+  if (developmentBaseUrl) {
+    const found = await checkBackend(developmentBaseUrl);
+
+    if (found) {
+      await setActiveBackend(developmentBaseUrl, subnetPrefix);
+
+      return {
+        baseUrl: developmentBaseUrl,
+        ipAddress,
+        subnet: subnetPrefix,
+        status: "found",
+      };
+    }
   }
 
   const foundBaseUrl = await scanSubnet(subnetPrefix, onProgress);

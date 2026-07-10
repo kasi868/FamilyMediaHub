@@ -24,7 +24,7 @@ export default function useUploadPicker() {
       const result = await DocumentPicker.getDocumentAsync({
         copyToCacheDirectory: true,
         multiple: true,
-        type: filePickerMimeTypes,
+        type: options.allowAllFiles ? "*/*" : filePickerMimeTypes,
       });
 
       const rawAssets =
@@ -36,7 +36,7 @@ export default function useUploadPicker() {
       const files = normalizePickerAssets(rawAssets, normalized);
 
       if (rawAssets.length && !files.length) {
-        Alert.alert("Unsupported file", "Choose a PDF, Office document, text file, or ZIP archive.");
+        Alert.alert("Unsupported file", "Choose a PDF, Office document, text/CSV/RTF file, or archive.");
       }
 
       return files;

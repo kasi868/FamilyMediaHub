@@ -35,6 +35,22 @@ const getNullableSize = (item) => {
   return Number.isFinite(numeric) && numeric > 0 ? numeric : null;
 };
 
+const normalizeMetadata = (value) => {
+  if (!value) {
+    return null;
+  }
+
+  if (typeof value === "string") {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+
+  return typeof value === "object" ? value : null;
+};
+
 const normalizeQueueItem = (item) => ({
   id: item.id || createLocalId(),
   upload_id: item.upload_id || item.uploadId || null,
@@ -63,6 +79,7 @@ const normalizeQueueItem = (item) => ({
   next_retry_at: item.next_retry_at || item.nextRetryAt || null,
   last_error_code: item.last_error_code || item.lastErrorCode || "",
   upload_speed_bps: Number(item.upload_speed_bps || item.uploadSpeedBps || 0),
+  backup_metadata: normalizeMetadata(item.backup_metadata || item.backupMetadata || item.metadata),
   created_at: item.created_at || now(),
   updated_at: item.updated_at || now(),
   completed_at: item.completed_at || null,
@@ -171,6 +188,7 @@ const queueItemColumns = [
   "next_retry_at",
   "last_error_code",
   "upload_speed_bps",
+  "backup_metadata",
   "created_at",
   "updated_at",
   "completed_at",
@@ -180,6 +198,10 @@ const toSqlValues = (item) =>
   queueItemColumns.map((column) => {
     if (column === "file_size") {
       return item.file_size ?? -1;
+    }
+
+    if (column === "backup_metadata") {
+      return item.backup_metadata ? JSON.stringify(item.backup_metadata) : null;
     }
 
     return item[column] ?? null;
@@ -314,6 +336,7 @@ const createSQLiteStore = () => {
           next_retry_at TEXT,
           last_error_code TEXT,
           upload_speed_bps INTEGER NOT NULL DEFAULT 0,
+          backup_metadata TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           completed_at TEXT
@@ -360,6 +383,7 @@ const createSQLiteStore = () => {
         await addColumn("last_error_code", "TEXT");
         await addColumn("dedup_key", "TEXT");
         await addColumn("upload_speed_bps", "INTEGER NOT NULL DEFAULT 0");
+        await addColumn("backup_metadata", "TEXT");
       } catch (migrationError) {
         console.error("[BackupQueueStore] SQLite migration failed:", migrationError);
       }
@@ -423,7 +447,17 @@ const createSQLiteStore = () => {
         [
           ...queueItemColumns
             .filter((column) => column !== "id")
-            .map((column) => (column === "file_size" ? nextItem.file_size ?? -1 : nextItem[column] ?? null)),
+            .map((column) => {
+              if (column === "file_size") {
+                return nextItem.file_size ?? -1;
+              }
+
+              if (column === "backup_metadata") {
+                return nextItem.backup_metadata ? JSON.stringify(nextItem.backup_metadata) : null;
+              }
+
+              return nextItem[column] ?? null;
+            }),
           id,
         ]
       );
@@ -508,6 +542,7 @@ export const backupQueueStore = {
       content_type: asset.mimeType || asset.type || "application/octet-stream",
       kind: asset.kind || asset.mediaType || defaults.kind,
       duration: asset.duration || 0,
+      backup_metadata: asset.backup_metadata || asset.backupMetadata || null,
       device_id: defaults.device_id,
       dedup_key: asset.dedup_key,
       child_id: defaults.child_id,

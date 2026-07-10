@@ -1,7 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as MediaLibrary from "expo-media-library";
-import { Platform } from "react-native";
 import { backupService } from "./backupService";
+import { backupFileScanService } from "./backupFileScanService";
 import { backupQueueMetaStore, backupQueueStore } from "./backupQueueStore";
 import {
   checkMediaLibraryPermissions,
@@ -9,7 +9,11 @@ import {
   requestMediaLibraryPermissions,
 } from "../utils/permissionHelper";
 import { createBackupLogger } from "../utils/backupLogger";
-import { createAssetDedupKey } from "../utils/mediaConstants";
+import {
+  SUPPORTED_IMAGE_EXTENSIONS,
+  SUPPORTED_VIDEO_EXTENSIONS,
+  createAssetDedupKey,
+} from "../utils/mediaConstants";
 import { resolveNullableFileSize } from "../utils/backupFileInfo";
 
 const SETTINGS_KEY = "@family-media-hub/backup-autosync-settings";
@@ -19,8 +23,13 @@ const SCAN_PAGE_SIZE = 250;
 const HEALTH_TIMEOUT_MS = 3000;
 const STOPPED_REASON = "auto sync is disabled";
 const logger = createBackupLogger("BackupScan");
+const BACKUP_MEDIA_TYPES = ["photo", "video", "file"];
 
 export const DEFAULT_AUTO_SYNC_SETTINGS = {
+  autoSyncEnabled: false,
+  backupPhotos: false,
+  backupVideos: false,
+  backupFiles: false,
   enabled: false,
   intervalMinutes: 30,
   scanLimit: DEFAULT_SCAN_LIMIT,
@@ -54,6 +63,7 @@ const TRANSIENT_BACKUP_META_FIELDS = {
 };
 
 const settingsListeners = new Set();
+let activeRunController = null;
 
 const notifySettingsListeners = (settings) => {
   settingsListeners.forEach((listener) => {
@@ -148,7 +158,7 @@ const getResolvedAssetUri = (asset, info = asset) =>
   ) || null;
 
 const getDetailedAssetInfo = async (asset) => {
-  if (Platform.OS !== "ios" || !MediaLibrary?.getAssetInfoAsync) {
+  if (!MediaLibrary?.getAssetInfoAsync) {
     return asset;
   }
 
@@ -161,7 +171,7 @@ const getDetailedAssetInfo = async (asset) => {
         return info;
       }
     } catch (_error) {
-      // Try the next ref shape. iOS legacy/new asset refs differ across Expo SDKs.
+      // Try the next ref shape. Asset refs differ across Expo SDKs and platforms.
     }
   }
 
@@ -182,6 +192,99 @@ const getAssetMimeType = (asset, info = asset) => {
   return getMimeType(asset);
 };
 
+const normalizeTimestamp = (value) => {
+  if (typeof value === "string" && value.trim()) {
+    const normalized = value.includes(":")
+      ? value.replace(/^(\d{4}):(\d{2}):(\d{2})/, "$1-$2-$3")
+      : value;
+    const parsed = new Date(normalized);
+    if (!Number.isNaN(parsed.getTime())) {
+      return parsed.toISOString();
+    }
+  }
+
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return null;
+  }
+
+  return new Date(numeric).toISOString();
+};
+
+const getAssetLocation = (asset, info = asset) => {
+  const location =
+    info?.location ||
+    info?.exif?.location ||
+    info?.exif?.gps ||
+    asset?.location ||
+    null;
+  const latitude = Number(
+    location?.latitude ??
+      location?.lat ??
+      info?.latitude ??
+      asset?.latitude
+  );
+  const longitude = Number(
+    location?.longitude ??
+      location?.lng ??
+      location?.lon ??
+      info?.longitude ??
+      asset?.longitude
+  );
+
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+    return null;
+  }
+
+  return {
+    latitude,
+    longitude,
+    source: location ? "media_library" : "asset",
+  };
+};
+
+const getBackupDateMetadata = ({ asset, info, discoveredAt }) => {
+  const capturedAt =
+    normalizeTimestamp(info?.creationTime ?? asset?.creationTime) ||
+    normalizeTimestamp(info?.exif?.DateTimeOriginal) ||
+    normalizeTimestamp(info?.exif?.DateTimeDigitized);
+  const modifiedAt = normalizeTimestamp(info?.modificationTime ?? asset?.modificationTime);
+  const backupDiscoveredAt = normalizeTimestamp(discoveredAt) || new Date().toISOString();
+
+  return {
+    captured_at: capturedAt || modifiedAt || backupDiscoveredAt,
+    modified_at: modifiedAt,
+    backup_discovered_at: backupDiscoveredAt,
+    date_source: capturedAt ? "captured_at" : modifiedAt ? "modified_at" : "backup_discovered_at",
+  };
+};
+
+const getAssetBackupMetadata = ({ asset, info, discoveredAt, fileName, fallbackSize }) => {
+  const location = getAssetLocation(asset, info);
+  const width = Number(info?.width ?? asset?.width);
+  const height = Number(info?.height ?? asset?.height);
+  const duration = Number(info?.duration ?? asset?.duration ?? 0);
+
+  const dateMetadata = getBackupDateMetadata({ asset, info, discoveredAt });
+
+  return {
+    ...dateMetadata,
+    backup_date: dateMetadata.backup_discovered_at,
+    display_date: dateMetadata.captured_at,
+    filename: fileName || asset?.filename || "",
+    media_type: asset?.expectedBackupType || info?.mediaType || asset?.mediaType || null,
+    mime_type: getAssetMimeType(asset, info) || getMimeType(asset),
+    file_size: fallbackSize || null,
+    duration_seconds: Number.isFinite(duration) ? duration : 0,
+    width: Number.isFinite(width) ? width : null,
+    height: Number.isFinite(height) ? height : null,
+    location,
+    latitude: location?.latitude ?? null,
+    longitude: location?.longitude ?? null,
+    exif: info?.exif || null,
+  };
+};
+
 const getExpectedAssetKind = (asset, info = asset) => {
   const mediaType = String(asset?.expectedBackupType || info?.mediaType || asset?.mediaType || "").toLowerCase();
   const mimeType = getAssetMimeType(asset, info);
@@ -194,21 +297,76 @@ const getExpectedAssetKind = (asset, info = asset) => {
   return null;
 };
 
+const isAllowedBackupAssetType = ({ asset, info, kind }) => {
+  const extension = getFileExtension(getAssetFileName(asset, info) || info?.localUri || info?.uri || asset?.uri);
+  const mimeType = getAssetMimeType(asset, info);
+
+  if (kind === "photo") {
+    return SUPPORTED_IMAGE_EXTENSIONS.has(extension) || mimeType.startsWith("image/");
+  }
+
+  if (kind === "video") {
+    return SUPPORTED_VIDEO_EXTENSIONS.has(extension) || mimeType.startsWith("video/");
+  }
+
+  return false;
+};
+
 const isSupportedBackupAsset = ({ asset, info, expectedType }) => {
   const kind = getExpectedAssetKind(asset, info);
-  return Boolean(kind && (!expectedType || kind === expectedType));
+  return Boolean(kind && (!expectedType || kind === expectedType) && isAllowedBackupAssetType({ asset, info, kind }));
 };
 
 
-const mergeSettings = (settings) => ({
-  ...DEFAULT_AUTO_SYNC_SETTINGS,
-  ...(settings || {}),
-});
+const getMediaTypesFromFlags = (settings = {}) =>
+  BACKUP_MEDIA_TYPES.filter((type) => {
+    if (type === "photo") return Boolean(settings.backupPhotos);
+    if (type === "video") return Boolean(settings.backupVideos);
+    if (type === "file") return Boolean(settings.backupFiles);
+    return false;
+  });
+
+const normalizeMediaTypes = (mediaTypes = []) =>
+  BACKUP_MEDIA_TYPES.filter((type) => Array.isArray(mediaTypes) && mediaTypes.includes(type));
+
+export const normalizeBackupSettings = (settings) => {
+  const input = settings || {};
+  const legacyMediaTypes = normalizeMediaTypes(input.mediaTypes);
+  const autoSyncEnabled =
+    typeof input.autoSyncEnabled === "boolean"
+      ? input.autoSyncEnabled
+      : Boolean(input.enabled);
+  const backupPhotos =
+    typeof input.backupPhotos === "boolean" ? input.backupPhotos : legacyMediaTypes.includes("photo");
+  const backupVideos =
+    typeof input.backupVideos === "boolean" ? input.backupVideos : legacyMediaTypes.includes("video");
+  const backupFiles =
+    typeof input.backupFiles === "boolean" ? input.backupFiles : legacyMediaTypes.includes("file");
+  const normalized = {
+    ...DEFAULT_AUTO_SYNC_SETTINGS,
+    ...input,
+    autoSyncEnabled,
+    backupPhotos,
+    backupVideos,
+    backupFiles,
+  };
+
+  normalized.enabled = autoSyncEnabled;
+  normalized.mediaTypes = getMediaTypesFromFlags(normalized);
+  normalized.intervalMinutes = Math.max(15, Number(normalized.intervalMinutes || DEFAULT_AUTO_SYNC_SETTINGS.intervalMinutes));
+  normalized.scanLimit = Math.max(1, Number(normalized.scanLimit || DEFAULT_SCAN_LIMIT));
+  return normalized;
+};
+
+export const getEnabledBackupMediaTypes = (settings) =>
+  normalizeBackupSettings(settings).mediaTypes;
+
+const mergeSettings = (settings) => normalizeBackupSettings(settings);
 
 const isAutoSyncEnabled = async (settings) => {
   const meta = await backupQueueMetaStore.get();
   const resolvedSettings = mergeSettings(settings || (await backupAutoSyncService.getSettings()));
-  return Boolean(resolvedSettings.enabled) && !meta?.stop_requested;
+  return Boolean(resolvedSettings.autoSyncEnabled) && !meta?.stop_requested;
 };
 
 const getStopResult = (reason = STOPPED_REASON) => ({
@@ -220,7 +378,7 @@ const getStopResult = (reason = STOPPED_REASON) => ({
 
 const getMediaPermission = async () => {
   try {
-    const result = await ensureMediaLibraryPermissions();
+    const result = await checkMediaLibraryPermissions();
 
     if (
       result.granted || 
@@ -234,7 +392,7 @@ const getMediaPermission = async () => {
       throw new Error(`Media library permission denied permanently: ${result.message}`);
     }
 
-    throw new Error(`Media library permission denied: ${result.message}`);
+    throw new Error(`Media library permission denied: ${result.message || "Permission required"}`);
   } catch (error) {
     logger.warn("Permission check failed", { reason: error?.message || String(error) });
     return false;
@@ -323,21 +481,23 @@ const scanMediaAssets = async (settings, options = {}) => {
     };
   }
 
-  const hasPermission = await getMediaPermission();
-
-  if (!hasPermission) {
-    return {
-      assets: [],
-      skippedReason: "media library permission was not granted",
-    };
-  }
-
   const selectedMediaTypes = (settings.mediaTypes || DEFAULT_AUTO_SYNC_SETTINGS.mediaTypes)
     .map(normalizeMediaType)
     .filter(Boolean);
   const deviceCounts = await getDeviceMediaCounts();
 
   const scanTypes = ["photo", "video"].filter((type) => selectedMediaTypes.includes(type) && getMediaLibraryTypeValue(type));
+
+  if (scanTypes.length > 0) {
+    const hasPermission = await getMediaPermission();
+
+    if (!hasPermission) {
+      return {
+        assets: [],
+        skippedReason: "media library permission was not granted",
+      };
+    }
+  }
 
   if (scanTypes.length < 1) {
     if (selectedMediaTypes.includes("file")) {
@@ -448,6 +608,13 @@ const scanMediaAssets = async (settings, options = {}) => {
         continue;
       }
       seenAssetKeys.add(dedupKey);
+      const backupMetadata = getAssetBackupMetadata({
+        asset,
+        info,
+        discoveredAt,
+        fileName,
+        fallbackSize,
+      });
 
       assets.push({
         id: asset.id || asset.localIdentifier || createAutoBackupId(asset, fallbackSize),
@@ -474,6 +641,15 @@ const scanMediaAssets = async (settings, options = {}) => {
         width: info?.width ?? asset.width,
         height: info?.height ?? asset.height,
         scan_discovered_at: discoveredAt,
+        captured_at: backupMetadata.captured_at,
+        modified_at: backupMetadata.modified_at,
+        backup_discovered_at: backupMetadata.backup_discovered_at,
+        date_source: backupMetadata.date_source,
+        latitude: backupMetadata.latitude,
+        longitude: backupMetadata.longitude,
+        location: backupMetadata.location,
+        exif: backupMetadata.exif,
+        backup_metadata: backupMetadata,
       });
     } catch (error) {
       processingFailureCount += 1;
@@ -543,12 +719,30 @@ export const backupAutoSyncService = {
   },
 
   updateSettings: async (updates) => {
-    const nextSettings = mergeSettings({
-      ...(await backupAutoSyncService.getSettings()),
-      ...updates,
-    });
+    const currentSettings = await backupAutoSyncService.getSettings();
+    const nextDraft = {
+      ...currentSettings,
+      ...(updates || {}),
+    };
 
-    if (updates?.enabled === false) {
+    if (Object.prototype.hasOwnProperty.call(updates || {}, "enabled")) {
+      nextDraft.autoSyncEnabled = Boolean(updates.enabled);
+    }
+
+    if (Object.prototype.hasOwnProperty.call(updates || {}, "autoSyncEnabled")) {
+      nextDraft.enabled = Boolean(updates.autoSyncEnabled);
+    }
+
+    if (Object.prototype.hasOwnProperty.call(updates || {}, "mediaTypes")) {
+      const mediaTypes = normalizeMediaTypes(updates.mediaTypes);
+      nextDraft.backupPhotos = mediaTypes.includes("photo");
+      nextDraft.backupVideos = mediaTypes.includes("video");
+      nextDraft.backupFiles = mediaTypes.includes("file");
+    }
+
+    const nextSettings = mergeSettings(nextDraft);
+
+    if (updates?.enabled === false || updates?.autoSyncEnabled === false) {
       await backupQueueMetaStore.merge({
         last_autosync_running: false,
         last_autosync_phase: "stopped",
@@ -557,7 +751,7 @@ export const backupAutoSyncService = {
       });
     }
 
-    if (updates?.enabled === true) {
+    if (updates?.enabled === true || updates?.autoSyncEnabled === true) {
       await backupQueueMetaStore.merge({
         last_autosync_phase: "idle",
         last_autosync_error: "",
@@ -571,10 +765,14 @@ export const backupAutoSyncService = {
   },
 
   stopNow: async () => {
-    const nextSettings = {
+    activeRunController?.abort?.();
+    activeRunController = null;
+
+    const nextSettings = mergeSettings({
       ...(await backupAutoSyncService.getSettings()),
+      autoSyncEnabled: false,
       enabled: false,
-    };
+    });
 
     await AsyncStorage.setItem(SETTINGS_KEY, JSON.stringify(nextSettings));
 
@@ -590,11 +788,25 @@ export const backupAutoSyncService = {
     return { stopped: true, skippedReason: STOPPED_REASON };
   },
 
+  stopActiveRun: async ({ phase = "stopped" } = {}) => {
+    activeRunController?.abort?.();
+    activeRunController = null;
+
+    await backupQueueMetaStore.merge({
+      last_autosync_running: false,
+      last_autosync_phase: phase,
+      last_autosync_error: "",
+      stop_requested: false,
+    });
+
+    return { stopped: true };
+  },
+
   startNow: async () => {
     await backupQueueMetaStore.merge({
       stop_requested: false,
     });
-    const nextSettings = await backupAutoSyncService.updateSettings({ enabled: true });
+    const nextSettings = await backupAutoSyncService.updateSettings({ autoSyncEnabled: true });
     return nextSettings;
   },
 
@@ -602,7 +814,7 @@ export const backupAutoSyncService = {
     const resolvedSettings = mergeSettings(settings || (await backupAutoSyncService.getSettings()));
     const meta = await backupQueueMetaStore.get();
 
-    if (!resolvedSettings.enabled || meta?.stop_requested) {
+    if (!resolvedSettings.autoSyncEnabled || meta?.stop_requested) {
       await backupQueueMetaStore.merge({
         last_autosync_scan_error: "",
         last_autosync_phase: "stopped",
@@ -619,7 +831,21 @@ export const backupAutoSyncService = {
       return { queued: [], scanned: 0, skippedReason: "no backup device is linked" };
     }
 
-    const scanResult = await scanMediaAssets(resolvedSettings, { lastScanAt: meta?.last_autosync_scan_at });
+    const scanResult = await scanMediaAssets(resolvedSettings);
+
+    if (resolvedSettings.mediaTypes.includes("file")) {
+      const fileScanResult = await backupFileScanService.scanStoredDirectories();
+      if (fileScanResult.permissionError) {
+        scanResult.skippedReason = fileScanResult.reason || "File backup folder permission is required";
+      }
+      if (Array.isArray(fileScanResult.assets) && fileScanResult.assets.length > 0) {
+        scanResult.assets.push(...fileScanResult.assets);
+        scanResult.discoveredCount = Number(scanResult.discoveredCount || 0) + fileScanResult.assets.length;
+      }
+      if (Array.isArray(fileScanResult.skipped) && fileScanResult.skipped.length > 0) {
+        scanResult.skipped.push(...fileScanResult.skipped.map((item) => item.uri || String(item)));
+      }
+    }
 
     if (scanResult.skippedReason) {
       await backupQueueMetaStore.merge({
@@ -703,11 +929,14 @@ export const backupAutoSyncService = {
     const resolvedSettings = mergeSettings(settings || (await backupAutoSyncService.getSettings()));
 
     const meta = await backupQueueMetaStore.get();
-    if (!resolvedSettings.enabled || meta?.stop_requested || !token || !deviceId || meta?.last_autosync_running) {
-      return { skipped: true, skippedReason: !resolvedSettings.enabled || meta?.stop_requested ? STOPPED_REASON : undefined };
+    if (!resolvedSettings.autoSyncEnabled || meta?.stop_requested || !token || !deviceId || meta?.last_autosync_running) {
+      return { skipped: true, skippedReason: !resolvedSettings.autoSyncEnabled || meta?.stop_requested ? STOPPED_REASON : undefined };
     }
 
     try {
+      const runController = typeof AbortController === "undefined" ? null : new AbortController();
+      activeRunController = runController;
+
       // Set the persistent running flag
       await backupQueueMetaStore.merge({
         last_autosync_running: true,
@@ -754,6 +983,7 @@ export const backupAutoSyncService = {
 
       const completed = await backupService.resumeQueue(token, {
         mediaTypes: resolvedSettings.mediaTypes,
+        signal: runController?.signal,
         shouldContinue: async () => backupAutoSyncService.isEnabled(),
         onProgress: async (progress) => {
           if (!(await backupAutoSyncService.isEnabled())) {
@@ -796,7 +1026,10 @@ export const backupAutoSyncService = {
       };
     } catch (error) {
       const meta = await backupQueueMetaStore.get();
-      const stopped = error?.message === STOPPED_REASON || meta?.stop_requested;
+      const aborted =
+        error?.name === "AbortError" ||
+        String(error?.message || "").toLowerCase().includes("abort");
+      const stopped = aborted || error?.message === STOPPED_REASON || meta?.stop_requested;
 
 
       await backupQueueMetaStore.merge({
@@ -811,6 +1044,7 @@ export const backupAutoSyncService = {
 
       throw error;
     } finally {
+      activeRunController = null;
       // Always ensure the running flag is cleared, even on unexpected errors
       await backupQueueMetaStore.merge({
         last_autosync_running: false,
@@ -822,7 +1056,7 @@ export const backupAutoSyncService = {
     const resolvedSettings = mergeSettings(settings || (await backupAutoSyncService.getSettings()));
     const meta = await backupQueueMetaStore.get();
 
-    if (!resolvedSettings.enabled || meta?.stop_requested) {
+    if (!resolvedSettings.autoSyncEnabled || meta?.stop_requested) {
       return {
         ...getStopResult(),
         permissionError: false,
@@ -839,7 +1073,21 @@ export const backupAutoSyncService = {
     }
 
     try {
-      const scanResult = await scanMediaAssets(resolvedSettings, { lastScanAt: meta?.last_autosync_scan_at });
+      const scanResult = await scanMediaAssets(resolvedSettings);
+
+      if (resolvedSettings.mediaTypes.includes("file")) {
+        const fileScanResult = await backupFileScanService.scanStoredDirectories();
+        if (fileScanResult.permissionError) {
+          scanResult.skippedReason = fileScanResult.reason || "File backup folder permission is required";
+        }
+        if (Array.isArray(fileScanResult.assets) && fileScanResult.assets.length > 0) {
+          scanResult.assets.push(...fileScanResult.assets);
+          scanResult.discoveredCount = Number(scanResult.discoveredCount || 0) + fileScanResult.assets.length;
+        }
+        if (Array.isArray(fileScanResult.skipped) && fileScanResult.skipped.length > 0) {
+          scanResult.skipped.push(...fileScanResult.skipped.map((item) => item.uri || String(item)));
+        }
+      }
 
       if (scanResult.skippedReason) {
         const isPermissionError = scanResult.skippedReason.includes("permission");
@@ -958,7 +1206,7 @@ export const backupAutoSyncService = {
   isEnabled: async () => {
     const settings = await backupAutoSyncService.getSettings();
     const meta = await backupQueueMetaStore.get();
-    return Boolean(settings.enabled) && !meta?.stop_requested;
+    return Boolean(settings.autoSyncEnabled) && !meta?.stop_requested;
   },
 
   getPermissionStatus: async () => {

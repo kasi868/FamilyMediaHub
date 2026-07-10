@@ -395,9 +395,9 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
         keyExtractor={getImageSectionKey}
         showsVerticalScrollIndicator={false}
         contentContainerStyle={styles.content}
-        initialNumToRender={3}
-        maxToRenderPerBatch={3}
-        windowSize={5}
+        initialNumToRender={8}
+        maxToRenderPerBatch={8}
+        windowSize={7}
         estimatedItemSize={240}
         refreshControl={
           <RefreshControl
@@ -435,17 +435,8 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
             </View>
             <Text style={[styles.emptyTitle, { color: theme.text }]}>No images available</Text>
             <Text style={[styles.emptySubtitle, { color: theme.subText }]}>
-              Upload an image from the Backup tab to see it here.
+              Turn on Photos backup to see images here.
             </Text>
-            <TouchableOpacity
-              style={[styles.emptyButton, { backgroundColor: theme.primary }]}
-              onPress={() => navigation.navigate("Upload")}
-              activeOpacity={0.85}
-            >
-              <Text style={[styles.emptyButtonText, { color: theme.buttonText }]}>
-                Upload Photo
-              </Text>
-            </TouchableOpacity>
           </View>
         }
       />

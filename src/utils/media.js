@@ -13,21 +13,40 @@ const appendAccessToken = (uri, token) => {
   return `${uri}${separator}access_token=${encodeURIComponent(token)}`;
 };
 
-export const getMediaUri = (item) =>
-  resolveMediaUri(
-    item?.local_uri ||
-    item?.previewUri ||
-    item?.uri ||
-    item?.localUri ||
-    item?.file_path ||
-    item?.backup_file_path ||
-    item?.download_url ||
-    item?.url ||
-    item?.fileUri ||
-    item?.path ||
-    item?.stored_file_name ||
-    item?.original_file_name
+export const getMediaUri = (item) => {
+  const isRecycled = String(item?.status || "").toUpperCase() === "RECYCLED";
+  const recycledMediaId = item?.id ?? item?.media_id ?? item?.mediaId ?? item?.digital_file_id ?? item?.digitalFileId;
+
+  if (isRecycled && recycledMediaId) {
+    return resolveMediaUri(ENDPOINTS.media.file(recycledMediaId));
+  }
+
+  return resolveMediaUri(
+    isRecycled
+      ? firstValue(
+          item?.recycle_storage_path,
+          item?.storage_path,
+          item?.file_path,
+          item?.download_url,
+          item?.url
+        )
+      : firstValue(
+          item?.local_uri,
+          item?.previewUri,
+          item?.uri,
+          item?.localUri,
+          item?.file_path,
+          item?.storage_path,
+          item?.backup_file_path,
+          item?.download_url,
+          item?.url,
+          item?.fileUri,
+          item?.path,
+          item?.stored_file_name,
+          item?.original_file_name
+        )
   );
+};
 
 export const getExplicitMediaId = (item) =>
   item?.media_id ?? item?.mediaId ?? item?.digital_file_id ?? item?.digitalFileId ?? null;
@@ -51,16 +70,12 @@ export const isVideoMedia = (item) => {
 export const getVideoStreamUri = (item) => {
   const explicitMediaId = getExplicitMediaId(item);
   const mediaId = explicitMediaId ?? getMediaItemId(item);
-  const hasDigitalFileIdentity = Boolean(
-    explicitMediaId ||
-      item?.source_table === "backup" ||
-      item?.source_table === "backup_files" ||
-      item?.source_table === "digital_files" ||
-      item?.source_id !== undefined ||
-      item?.storage_path
-  );
 
-  if (mediaId && isVideoMedia(item) && (hasDigitalFileIdentity || !isBackupMedia(item))) {
+  if (!isVideoMedia(item)) {
+    return getMediaUri(item);
+  }
+
+  if (mediaId && (explicitMediaId || !isBackupMedia(item))) {
     return resolveMediaUri(ENDPOINTS.media.videoStream(mediaId));
   }
 
@@ -103,7 +118,11 @@ export const isBackupMedia = (item) =>
   );
 
 export const mediaRequiresAuth = (item) =>
-  Boolean(item?.requires_auth || isBackupMedia(item));
+  Boolean(
+    item?.requires_auth ||
+      String(item?.status || "").toUpperCase() === "RECYCLED" ||
+      isBackupMedia(item)
+  );
 
 export const getMediaSource = (item, token, uriOverride) => {
   const uri = uriOverride || getMediaUri(item);
@@ -214,10 +233,7 @@ export const getVideoThumbnailUri = (item) => {
     item?.metadata?.thumbnail_url,
     item?.metadata?.thumbnail_path,
     item?.metadata?.video?.thumbnail_url,
-    item?.metadata?.video?.thumbnail_path,
-    item?.backup_file_path,
-    item?.download_url,
-    item?.url
+    item?.metadata?.video?.thumbnail_path
   );
 
   if (thumbnailPath) {

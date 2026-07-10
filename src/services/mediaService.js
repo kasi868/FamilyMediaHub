@@ -57,9 +57,10 @@ const filterMediaResponse = (response) => {
 };
 
 const requestCachedMediaList = (cacheKey, endpoint, options) => {
+  const { forceRefresh, ...requestOptions } = options || {};
   const cached = mediaListCache.get(cacheKey);
 
-  if (cached && Date.now() - cached.createdAt < MEDIA_LIST_CACHE_TTL) {
+  if (!forceRefresh && cached && Date.now() - cached.createdAt < MEDIA_LIST_CACHE_TTL) {
     return Promise.resolve(cached.value);
   }
 
@@ -67,7 +68,7 @@ const requestCachedMediaList = (cacheKey, endpoint, options) => {
     return pendingMediaLists.get(cacheKey);
   }
 
-  const requestPromise = apiRequest(endpoint, options)
+  const requestPromise = apiRequest(endpoint, requestOptions)
     .then((value) => {
       const filteredValue = filterMediaResponse(value);
       mediaListCache.set(cacheKey, {
@@ -115,30 +116,33 @@ const prepareUploadPayload = async (payload) => {
 };
 
 export const mediaService = {
-  listMediaForParent: (token, category) =>
+  listMediaForParent: (token, category, options = {}) =>
     requestCachedMediaList(
       getMediaListCacheKey(token, "parent", { category }),
       ENDPOINTS.media.listForParent(category),
       {
         token,
+        forceRefresh: options.forceRefresh,
       }
     ),
 
-  listMediaForChild: (childId, token, category) =>
+  listMediaForChild: (childId, token, category, options = {}) =>
     requestCachedMediaList(
       getMediaListCacheKey(token, "child", { childId, category }),
       ENDPOINTS.media.listForChild(childId, category),
       {
         token,
+        forceRefresh: options.forceRefresh,
       }
     ),
 
-  listMediaForDevice: (deviceId, token, filters) =>
+  listMediaForDevice: (deviceId, token, filters, options = {}) =>
     requestCachedMediaList(
       getMediaListCacheKey(token, "device", { deviceId, filters }),
       ENDPOINTS.media.listForDevice(deviceId, filters),
       {
         token,
+        forceRefresh: options.forceRefresh,
       }
     ),
 
@@ -160,6 +164,40 @@ export const mediaService = {
   },
 
   clearCache: clearMediaListCache,
+
+  listRecycleBin: async (token) => {
+    const response = await apiRequest(ENDPOINTS.media.recycleBin, {
+      token,
+    });
+    return filterMediaResponse(response);
+  },
+
+  moveToRecycleBin: async (mediaId, token) => {
+    const response = await apiRequest(ENDPOINTS.media.moveToRecycleBin(mediaId), {
+      method: "DELETE",
+      token,
+    });
+    clearMediaListCache();
+    return response;
+  },
+
+  restoreFromRecycleBin: async (mediaId, token) => {
+    const response = await apiRequest(ENDPOINTS.media.restoreFromRecycleBin(mediaId), {
+      method: "POST",
+      token,
+    });
+    clearMediaListCache();
+    return response;
+  },
+
+  permanentlyDelete: async (mediaId, token) => {
+    const response = await apiRequest(ENDPOINTS.media.permanentlyDelete(mediaId), {
+      method: "DELETE",
+      token,
+    });
+    clearMediaListCache();
+    return response;
+  },
 
   cancelUpload: (uploadId, token, options = {}) =>
     apiRequest(

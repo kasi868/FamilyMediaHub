@@ -70,13 +70,6 @@ export default function ZoomableMedia({
   );
 
   const onPinchStateChange = ({ nativeEvent }) => {
-    console.log("[GESTURE_STATE]", {
-      type: "pinch",
-      state: nativeEvent.state,
-      oldState: nativeEvent.oldState,
-      scale: nativeEvent.scale,
-    });
-
     if (nativeEvent.oldState === State.ACTIVE) {
       const { focalX, focalY, scale: gestureScale } = nativeEvent;
       const nextScale = clamp(lastScale.current * gestureScale, MIN_SCALE, MAX_SCALE);
@@ -121,15 +114,6 @@ export default function ZoomableMedia({
   );
 
   const onPanStateChange = ({ nativeEvent }) => {
-    console.log("[GESTURE_STATE]", {
-      type: "pan",
-      state: nativeEvent.state,
-      oldState: nativeEvent.oldState,
-      translationX: nativeEvent.translationX,
-      translationY: nativeEvent.translationY,
-      enabled: panEnabled,
-    });
-
     if (nativeEvent.state === State.BEGAN) {
       pan.setOffset(lastPan.current);
       pan.setValue({ x: 0, y: 0 });
@@ -168,12 +152,6 @@ export default function ZoomableMedia({
   };
 
   const onDoubleTapStateChange = ({ nativeEvent }) => {
-    console.log("[GESTURE_STATE]", {
-      type: "double_tap",
-      state: nativeEvent.state,
-      oldState: nativeEvent.oldState,
-    });
-
     if (nativeEvent.state !== State.ACTIVE) {
       return;
     }

@@ -225,7 +225,7 @@ export default function BackupDashboardScreen({ navigation, route, onOpenMenu })
       } else if (action === "resume" || action === "retry") {
         await queueManager.resume(item.id);
       } else if (action === "cancel") {
-        await queueManager.cancel(item.id);
+        await backupService.cancelQueueItem(item.id);
       }
 
       // UI will refresh via the onQueueChanged listener.

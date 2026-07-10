@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useReducer } from "react";
 import {
   ActivityIndicator,
+  Linking,
   InteractionManager,
-  Modal,
   ScrollView,
   Platform,
   StyleSheet,
@@ -16,10 +16,13 @@ import { Ionicons } from "@expo/vector-icons";
 import AppHeader from "../../components/navigation/AppHeader";
 import { useAuth } from "../../hooks/useAuth";
 import { useProfile } from "../../context/ProfileContext";
-import { backupAutoSyncService } from "../../services/backupAutoSyncService";
+import useUploadPicker from "../../hooks/useUploadPicker";
+import { backupAutoSyncService, getEnabledBackupMediaTypes } from "../../services/backupAutoSyncService";
 import { backupBackgroundTask } from "../../services/backupBackgroundTask";
+import { backupFileScanService } from "../../services/backupFileScanService";
 import { backupService } from "../../services/backupService";
 import {
+  ensureRegisteredDevice,
   getLoggedInChildId,
   getRegisteredDeviceId,
 } from "../../utils/deviceRegistration";
@@ -30,6 +33,22 @@ const bytesToGb = (bytes = 0) => `${(Number(bytes || 0) / (1024 * 1024 * 1024)).
 
 const formatCount = (value = 0) => Number(value || 0).toLocaleString();
 const BACKUP_TYPES = ["photo", "video", "file"];
+
+const mediaTypeLabel = (type) =>
+  type === "photo" ? "Photos" : type === "video" ? "Videos" : "Files";
+
+const getSelectedMediaTypes = (settings) => getEnabledBackupMediaTypes(settings);
+
+const getSettingsForMediaTypes = (mediaTypes = [], extra = {}) => {
+  const selected = new Set(mediaTypes);
+  return {
+    ...extra,
+    backupPhotos: selected.has("photo"),
+    backupVideos: selected.has("video"),
+    backupFiles: selected.has("file"),
+    mediaTypes: BACKUP_TYPES.filter((type) => selected.has(type)),
+  };
+};
 
 const getFileKind = (item) => {
   const type = String(item.content_type || "").toLowerCase();
@@ -95,15 +114,16 @@ const initialState = {
   isScanning: false,
   isTogglingSync: false,
   scanMessage: "",
-  enableModalVisible: false,
-  draftMediaTypes: BACKUP_TYPES,
-  enableValidation: "",
 };
 
 function backupSettingsReducer(state, action) {
   switch (action.type) {
     case "SET_DATA":
-      return { ...state, settings: action.settings, snapshot: action.snapshot };
+      return {
+        ...state,
+        settings: action.settings,
+        snapshot: action.snapshot,
+      };
     case "UPDATE_SETTINGS":
       return { ...state, settings: action.settings };
     case "SCAN_START":
@@ -116,32 +136,26 @@ function backupSettingsReducer(state, action) {
       return { ...state, isTogglingSync: true, scanMessage: "" };
     case "TOGGLE_SYNC_END":
       return { ...state, isTogglingSync: false };
-    case "SHOW_MODAL":
-      return { ...state, enableModalVisible: true, draftMediaTypes: action.draftMediaTypes, enableValidation: "" };
-    case "HIDE_MODAL":
-      return { ...state, enableModalVisible: false, enableValidation: "" };
-    case "SET_DRAFT_MEDIA_TYPES":
-      return { ...state, draftMediaTypes: action.draftMediaTypes, enableValidation: "" };
-    case "SET_MODAL_VALIDATION":
-      return { ...state, enableValidation: action.message };
     default:
       return state;
   }
 }
 
 export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
-  const { authToken, currentUser, parentDevices } = useAuth();
+  const { authToken, currentUser, parentDevices, refreshDevices, loadDeviceChildren } = useAuth();
   const { viewerProfile } = useProfile();
+  const { pickUploadFiles } = useUploadPicker();
 
   const [state, dispatch] = useReducer(backupSettingsReducer, initialState);
-  const { settings, snapshot, isTogglingSync, scanMessage, enableModalVisible, draftMediaTypes, enableValidation } = state;
+  const { settings, snapshot, isTogglingSync, scanMessage } = state;
 
-  const isAutoSyncEnabled = Boolean(settings?.enabled);
-  const mediaTypes = settings?.mediaTypes || [];
+  const isAutoSyncEnabled = Boolean(settings?.autoSyncEnabled);
+  const mediaTypes = getSelectedMediaTypes(settings);
   const photos = mediaTypes.includes("photo");
   const videos = mediaTypes.includes("video");
   const files = mediaTypes.includes("file");
   const hasSelectedBackupType = mediaTypes.some((type) => BACKUP_TYPES.includes(type));
+  const isBackupActive = hasSelectedBackupType && Boolean(settings?.autoSyncEnabled);
 
   const deviceId = getRegisteredDeviceId(currentUser, parentDevices);
 
@@ -260,7 +274,11 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
       ]);
 
       if (!isCancelled) {
-        dispatch({ type: "SET_DATA", settings: nextSettings, snapshot: nextSnapshot });
+        dispatch({
+          type: "SET_DATA",
+          settings: nextSettings,
+          snapshot: nextSnapshot,
+        });
       }
     };
 
@@ -282,12 +300,121 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
     };
   }, []);
 
+  const getBackupContext = useCallback(async (nextSettings) => {
+    if (!authToken || !currentUser) {
+      dispatch({ type: "SCAN_PROGRESS", message: "Sign in before starting backup." });
+      return null;
+    }
+
+    const resolvedDeviceId =
+      deviceId ||
+      (await ensureRegisteredDevice({
+        authToken,
+        currentUser,
+        parentDevices,
+        refreshDevices,
+        childId,
+        loadDeviceChildren,
+      }).catch(() => null));
+
+    if (!resolvedDeviceId) {
+      dispatch({ type: "SCAN_PROGRESS", message: "Unable to register this device for backup." });
+      return null;
+    }
+
+    return {
+      token: authToken,
+      deviceId: resolvedDeviceId,
+      childId,
+      settings: nextSettings,
+    };
+  }, [
+    authToken,
+    childId,
+    currentUser,
+    deviceId,
+    loadDeviceChildren,
+    parentDevices,
+    refreshDevices,
+  ]);
+
+  const enqueuePickedFiles = useCallback(async (nextSettings, options = {}) => {
+    const context = await getBackupContext(nextSettings);
+    if (!context) {
+      return false;
+    }
+
+    let assets = [];
+
+    if (Platform.OS === "android") {
+      dispatch({
+        type: "SCAN_PROGRESS",
+        message: options.requestFolder ? "Choose a folder for file backup..." : "Scanning selected folders...",
+      });
+      const scanResult = await backupFileScanService.scanStoredDirectories({
+        requestIfEmpty: true,
+        requestDirectory: Boolean(options.requestFolder),
+      });
+
+      if (scanResult.permissionError) {
+        dispatch({ type: "SCAN_PROGRESS", message: scanResult.reason || "Choose a folder for file backup." });
+        return false;
+      }
+
+      assets = scanResult.assets || [];
+      if (!assets.length) {
+        dispatch({ type: "SCAN_PROGRESS", message: "No supported files found in selected folders." });
+        return true;
+      }
+    } else {
+      const pickedFiles = await pickUploadFiles("files", { allowAllFiles: true });
+
+      if (!pickedFiles.length) {
+        dispatch({ type: "SCAN_PROGRESS", message: "Choose files to start file backup." });
+        return false;
+      }
+
+      const now = Date.now();
+      assets = pickedFiles.map((file, index) => ({
+        ...file,
+        id: `file-backup-${now}-${index}`,
+        uri: file.uri,
+        localUri: file.uri,
+        local_uri: file.uri,
+        name: file.name || file.fileName || `file-${now}-${index}`,
+        fileName: file.fileName || file.name || `file-${now}-${index}`,
+        originalFileName: file.fileName || file.name || `file-${now}-${index}`,
+        original_file_name: file.fileName || file.name || `file-${now}-${index}`,
+        mimeType: file.mimeType || file.type || "application/octet-stream",
+        content_type: file.mimeType || file.type || "application/octet-stream",
+        type: file.mimeType || file.type || "application/octet-stream",
+        size: file.size || file.fileSize || 0,
+        fileSize: file.size || file.fileSize || 0,
+        file_size: file.size || file.fileSize || 0,
+        mediaType: "file",
+        kind: "file",
+        dedup_key: `file:${file.name || file.fileName || file.uri}:${file.size || file.fileSize || 0}:${file.uri}`,
+        dedupKey: `file:${file.name || file.fileName || file.uri}:${file.size || file.fileSize || 0}:${file.uri}`,
+      }));
+    }
+
+    const queued = await backupService.enqueueAssets(assets, {
+      device_id: context.deviceId,
+      child_id: context.childId,
+    });
+
+    dispatch({ type: "SCAN_PROGRESS", message: `${queued.length} files queued for backup.` });
+    return Platform.OS === "android" || queued.length > 0;
+  }, [getBackupContext, pickUploadFiles]);
+
   const updateMediaType = async (type, enabled) => {
-    if (!isAutoSyncEnabled) {
+    if (isTogglingSync) {
       return;
     }
 
-    const nextMediaTypes = new Set(settings?.mediaTypes || []);
+    dispatch({ type: "TOGGLE_SYNC_START" });
+
+    const nextMediaTypes = new Set(mediaTypes);
 
     if (enabled) {
       nextMediaTypes.add(type);
@@ -295,94 +422,121 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
       nextMediaTypes.delete(type);
     }
 
-    const nextSettings = await backupAutoSyncService.updateSettings({
-      mediaTypes: Array.from(nextMediaTypes),
-    });
-    dispatch({ type: "UPDATE_SETTINGS", settings: nextSettings });
-  };
-
-  const toggleDraftMediaType = (type) => {
-    const nextTypes = new Set(draftMediaTypes);
-    if (nextTypes.has(type)) {
-      nextTypes.delete(type);
-    } else {
-      nextTypes.add(type);
-    }
-    dispatch({ type: "SET_DRAFT_MEDIA_TYPES", draftMediaTypes: Array.from(nextTypes) });
-  };
-
-  const cancelEnableBackup = () => {
-    dispatch({ type: "HIDE_MODAL" });
-    dispatch({ type: "UPDATE_SETTINGS", settings: { ...(settings || {}), enabled: false } });
-  };
-
-  const enableBackup = async () => {
-    if (!draftMediaTypes.length) {
-      dispatch({ type: "SET_MODAL_VALIDATION", message: "Please select at least one backup type." });
-      dispatch({ type: "UPDATE_SETTINGS", settings: { ...(settings || {}), enabled: false } });
-      return;
-    }
-
-    dispatch({ type: "TOGGLE_SYNC_START" });
+    const selectedTypes = BACKUP_TYPES.filter((backupType) => nextMediaTypes.has(backupType));
 
     try {
-      const nextSettings = await backupAutoSyncService.updateSettings({
-        enabled: true,
-        mediaTypes: draftMediaTypes,
-      });
-
-      dispatch({ type: "UPDATE_SETTINGS", settings: nextSettings });
-      dispatch({ type: "HIDE_MODAL" });
-      dispatch({ type: "SCAN_PROGRESS", message: "Auto sync enabled." });
-
-      if (authToken && deviceId) {
-        await backupBackgroundTask.saveContext({
-          token: authToken,
-          deviceId,
-          childId,
-          settings: nextSettings,
-        }).catch(() => {});
-        await backupBackgroundTask.register({
-          intervalMinutes: nextSettings.intervalMinutes,
-        }).catch(() => {});
+      if (enabled && type !== "file") {
+        await requestSelectedMediaPermissions([type]);
       }
 
-      // Polling will update state
-    } catch (error) {
-      dispatch({ type: "SCAN_PROGRESS", message: `Error: ${error?.message || "Unable to enable backup."}` });
-      // Polling will update state
-    } finally {
-      dispatch({ type: "TOGGLE_SYNC_END" });
-      setTimeout(() => dispatch({ type: "SCAN_PROGRESS", message: "" }), 5000);
-    }
-  };
+      if (!selectedTypes.length) {
+        const nextSettings = await backupAutoSyncService.updateSettings(
+          getSettingsForMediaTypes([], {
+            autoSyncEnabled: false,
+            enabled: false,
+          })
+        );
 
-  const toggleAutoSync = useCallback(async (enabled) => {
-    if (isTogglingSync) {
-      return;
-    }
-    dispatch({ type: "TOGGLE_SYNC_START" });
-
-    try {
-      if (!enabled) {
-        dispatch({ type: "UPDATE_SETTINGS", settings: { ...(settings || {}), enabled: false } });
+        dispatch({ type: "UPDATE_SETTINGS", settings: nextSettings });
         await backupAutoSyncService.stopNow();
         await backupBackgroundTask.saveContext(null).catch(() => {});
         await backupBackgroundTask.unregister?.().catch(() => {});
-        dispatch({ type: "SCAN_PROGRESS", message: "Auto sync stopped." });
-        // Polling will update state
+        dispatch({ type: "SCAN_PROGRESS", message: `${type === "photo" ? "Photos" : type === "video" ? "Videos" : "Files"} backup stopped.` });
         return;
       }
-      const draftTypes = settings?.mediaTypes?.length ? settings.mediaTypes : BACKUP_TYPES;
-      dispatch({ type: "SHOW_MODAL", draftMediaTypes: draftTypes });
+
+      if (isAutoSyncEnabled) {
+        await backupAutoSyncService.stopActiveRun({ phase: "updating_categories" });
+      }
+
+      const nextSettings = await backupAutoSyncService.updateSettings(
+        getSettingsForMediaTypes(selectedTypes, {
+          autoSyncEnabled: true,
+          enabled: true,
+        })
+      );
+
+      if (enabled && type === "file") {
+        const queuedFiles = await enqueuePickedFiles(nextSettings, { requestFolder: true });
+        if (!queuedFiles) {
+          const rolledBackTypes = selectedTypes.filter((selectedType) => selectedType !== "file");
+          const rolledBackSettings = await backupAutoSyncService.updateSettings(
+            getSettingsForMediaTypes(rolledBackTypes, {
+              autoSyncEnabled: rolledBackTypes.length > 0,
+              enabled: rolledBackTypes.length > 0,
+            })
+          );
+          dispatch({ type: "UPDATE_SETTINGS", settings: rolledBackSettings });
+          return;
+        }
+      }
+
+      dispatch({ type: "UPDATE_SETTINGS", settings: nextSettings });
+      dispatch({
+        type: "SCAN_PROGRESS",
+        message: `${mediaTypeLabel(type)} backup ${enabled ? "started" : "stopped"}.`,
+      });
+
+      startBackupNow(nextSettings);
     } catch (error) {
-      dispatch({ type: "SCAN_PROGRESS", message: `Error: ${error?.message || "Unable to update auto sync."}` });
-      // Polling will update state
+      const message = error?.message || "Permission required";
+      dispatch({ type: "SCAN_PROGRESS", message: `Error: ${message}` });
+
+      if (error?.permanent) {
+        Alert.alert(
+          `${mediaTypeLabel(type)} permission required`,
+          "Android is blocking permission prompts for this app. Open Settings, allow Photos and Videos access, then come back and turn backup on again.",
+          [
+            { text: "Cancel", style: "cancel" },
+            {
+              text: "Open Settings",
+              onPress: () => {
+                Linking.openSettings?.().catch(() => {});
+              },
+            },
+          ]
+        );
+      }
     } finally {
       dispatch({ type: "TOGGLE_SYNC_END" });
       setTimeout(() => dispatch({ type: "SCAN_PROGRESS", message: "" }), 5000);
     }
-  }, [isTogglingSync, settings]);
+  };
+
+  const requestSelectedMediaPermissions = useCallback(async (selectedTypes) => {
+    for (const type of selectedTypes) {
+      if (type !== "photo" && type !== "video") {
+        continue;
+      }
+
+      const permission = await backupAutoSyncService.ensureMediaTypePermission({
+        type,
+        shouldRequestIfLimited: true,
+      });
+
+      if (!permission?.granted) {
+        const error = new Error(permission?.message || "Media permission is required to start backup.");
+        error.permanent = Boolean(permission?.permanent || permission?.canAskAgain === false);
+        error.permission = permission;
+        throw error;
+      }
+    }
+  }, []);
+
+  const startBackupNow = useCallback(async (nextSettings) => {
+    const context = await getBackupContext(nextSettings);
+    if (!context) {
+      return;
+    }
+
+    await backupBackgroundTask.saveContext(context).catch(() => {});
+    await backupBackgroundTask.register({
+      intervalMinutes: nextSettings.intervalMinutes,
+    }).catch(() => {});
+    backupAutoSyncService.runOnce(context).catch((error) => {
+      dispatch({ type: "SCAN_PROGRESS", message: `Error: ${error?.message || "Unable to start backup."}` });
+    });
+  }, [getBackupContext]);
 
   const showSkippedList = () => {
     const list = snapshot.meta?.last_autosync_skipped_list;
@@ -399,18 +553,22 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
     );
   };
 
-  const autoSyncRunning = isAutoSyncEnabled && Boolean(snapshot.meta?.last_autosync_running);
-  const statusTitle = !isAutoSyncEnabled
-    ? "Auto sync is off"
-    : snapshot.meta?.last_autosync_error
+  const autoSyncRunning = isBackupActive && Boolean(snapshot.meta?.last_autosync_running);
+  const attentionMessage = snapshot.meta?.last_autosync_error || snapshot.meta?.last_autosync_scan_error || "";
+  const permissionRequired = isBackupActive && String(attentionMessage).toLowerCase().includes("permission");
+  const statusTitle = !isBackupActive
+    ? "Backup is off"
+    : permissionRequired
+      ? "Permission required"
+      : attentionMessage
       ? "Backup needs attention"
       : autoSyncRunning
-        ? `Auto sync ${String(snapshot.meta?.last_autosync_phase || "running").replace(/_/g, " ")}`
-        : "Auto sync is on";
-  const statusDetail = !isAutoSyncEnabled
-    ? "Sync is stopped. Turn on Auto sync to resume."
-    : snapshot.meta?.last_autosync_error
-      ? snapshot.meta.last_autosync_error
+        ? `Backup ${String(snapshot.meta?.last_autosync_phase || "running").replace(/_/g, " ")}`
+        : "Backup is on";
+  const statusDetail = !isBackupActive
+    ? "Turn on Photos, Videos, or Files to start backup."
+    : attentionMessage
+      ? attentionMessage
       : autoSyncRunning && snapshot.meta?.last_autosync_current_file
         ? snapshot.meta.last_autosync_current_file
         : `Last backup: ${formatLastBackup(snapshot.meta?.last_autosync_at)}`;
@@ -431,21 +589,14 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
       <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
         <View style={styles.introCard}>
           <View style={styles.shieldIcon}>
-            <Ionicons name={isAutoSyncEnabled ? "shield" : "pause"} size={18} color="#FFFFFF" />
+            <Ionicons name={isBackupActive ? "shield" : "pause"} size={18} color="#FFFFFF" />
           </View>
           <View style={styles.flex}>
-            <Text style={styles.cardTitle}>{isAutoSyncEnabled ? "Auto sync enabled" : "Auto sync disabled"}</Text>
+            <Text style={styles.cardTitle}>{isBackupActive ? "Backup enabled" : "Backup disabled"}</Text>
             <Text style={styles.cardSub}>
-              Storage: {snapshot.storageType} - {snapshot.meta?.last_autosync_scan_count || 0} scanned
+              Select Photos, Videos, or Files below to start backup.
             </Text>
           </View>
-          <Switch
-            value={isAutoSyncEnabled}
-            onValueChange={toggleAutoSync}
-            disabled={isTogglingSync}
-            trackColor={{ false: "#E5E7EB", true: "#5B3FFF" }}
-            thumbColor="#FFFFFF"
-          />
         </View>
 
         <View style={styles.heroCard}>
@@ -455,23 +606,24 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
           </View>
           <View style={styles.signalWrap}>
             <View style={styles.dottedLine} />
-            <Ionicons name={isAutoSyncEnabled ? "wifi" : "pause-circle"} size={18} color="#5B3FFF" />
+            <Ionicons name={isBackupActive ? "wifi" : "pause-circle"} size={18} color="#5B3FFF" />
             <View style={styles.dottedLine} />
           </View>
           <View style={styles.driveMock}>
             <View style={styles.checkBubble}>
               <Ionicons
-                name={autoSyncRunning ? "sync" : isAutoSyncEnabled ? "checkmark" : "pause"}
+                name={autoSyncRunning ? "sync" : isBackupActive ? "checkmark" : "pause"}
                 size={16}
                 color="#FFFFFF"
               />
             </View>
             <Ionicons name="home-outline" size={16} color="#64748B" />
+            <Text style={styles.homeScanText}>{formatCount(snapshot.meta?.last_autosync_scan_count || 0)} scanned</Text>
           </View>
         </View>
 
         <Text style={styles.sectionTitle}>Backup by File Type</Text>
-        <Text style={styles.sectionSub}>Toggle on or off to choose what gets backed up automatically.</Text>
+        <Text style={styles.sectionSub}>Turn on Photos, Videos, or Files to start backup automatically.</Text>
 
         <MediaToggle
           icon="image"
@@ -479,7 +631,7 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
           stats={backupStats.photo}
           value={photos}
           onValueChange={(enabled) => updateMediaType("photo", enabled)}
-          disabled={!isAutoSyncEnabled || isTogglingSync}
+          disabled={isTogglingSync}
         />
         <MediaToggle
           icon="videocam"
@@ -487,7 +639,7 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
           stats={backupStats.video}
           value={videos}
           onValueChange={(enabled) => updateMediaType("video", enabled)}
-          disabled={!isAutoSyncEnabled || isTogglingSync}
+          disabled={isTogglingSync}
         />
         <MediaToggle
           icon="document-text"
@@ -495,22 +647,22 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
           stats={backupStats.file}
           value={files}
           onValueChange={(enabled) => updateMediaType("file", enabled)}
-          disabled={!isAutoSyncEnabled || isTogglingSync}
+          disabled={isTogglingSync}
         />
 
         <View style={styles.statusCard}>
           <View style={styles.statusLeft}>
             <Ionicons
-              name={!isAutoSyncEnabled ? "pause-circle" : snapshot.meta?.last_autosync_error ? "alert-circle" : "checkmark-circle"}
+              name={!isBackupActive ? "pause-circle" : attentionMessage ? "alert-circle" : "checkmark-circle"}
               size={22}
-              color={!isAutoSyncEnabled ? "#6B7280" : snapshot.meta?.last_autosync_error ? "#EF4444" : "#22C55E"}
+              color={!isBackupActive ? "#6B7280" : attentionMessage ? "#EF4444" : "#22C55E"}
             />
             <View style={styles.flex}>
               <Text style={styles.statusTitle}>{statusTitle}</Text>
               <Text style={styles.statusSub} numberOfLines={1}>
                 {statusDetail}
               </Text>
-              {isAutoSyncEnabled && backupStats.totalCount > 0 && (
+              {isBackupActive && backupStats.totalCount > 0 && (
                 <View style={styles.progressSection}>
                   <View style={styles.progressTrack}>
                     <View style={[styles.progressFill, { width: `${backupStats.percent}%` }]} />
@@ -522,8 +674,8 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
           </View>
 
           <View style={styles.autoBadge}>
-            <Ionicons name={isAutoSyncEnabled ? "sync" : "pause"} size={13} color="#5B3FFF" />
-            <Text style={styles.autoBadgeText}>{isAutoSyncEnabled ? "Auto" : "Off"}</Text>
+            <Ionicons name={isBackupActive ? "sync" : "pause"} size={13} color="#5B3FFF" />
+            <Text style={styles.autoBadgeText}>{isBackupActive ? "On" : "Off"}</Text>
           </View>
         </View>
 
@@ -536,7 +688,7 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
           </TouchableOpacity>
         )}
 
-        {isAutoSyncEnabled && !hasSelectedBackupType ? (
+        {isBackupActive && !hasSelectedBackupType ? (
           <View style={styles.validationBanner}>
             <Ionicons name="information-circle-outline" size={15} color="#92400E" />
             <Text style={styles.validationBannerText}>Select at least one backup type.</Text>
@@ -577,59 +729,6 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
         </View>
       </ScrollView>
 
-      <Modal
-        visible={enableModalVisible}
-        transparent
-        animationType="slide"
-        onRequestClose={cancelEnableBackup}
-      >
-        <View style={styles.modalOverlay}>
-          <TouchableOpacity style={styles.modalDismissArea} activeOpacity={1} onPress={cancelEnableBackup} />
-          <View style={styles.bottomSheet}>
-            <View style={styles.sheetHandle} />
-            <Text style={styles.sheetTitle}>Enable Backup</Text>
-            <Text style={styles.sheetMessage}>Choose what you want to back up.</Text>
-
-            <BackupTypeOption
-              icon="image-outline"
-              title="Photos"
-              selected={draftMediaTypes.includes("photo")}
-              onPress={() => toggleDraftMediaType("photo")}
-            />
-            <BackupTypeOption
-              icon="videocam-outline"
-              title="Videos"
-              selected={draftMediaTypes.includes("video")}
-              onPress={() => toggleDraftMediaType("video")}
-            />
-            <BackupTypeOption
-              icon="document-text-outline"
-              title="Files"
-              selected={draftMediaTypes.includes("file")}
-              onPress={() => toggleDraftMediaType("file")}
-            />
-
-            {enableValidation ? (
-              <Text style={styles.validationText}>{enableValidation}</Text>
-            ) : null}
-
-            <View style={styles.sheetActions}>
-              <TouchableOpacity style={styles.cancelButton} onPress={cancelEnableBackup} disabled={isTogglingSync}>
-                <Text style={styles.cancelButtonText}>Cancel</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.enableButton, isTogglingSync && styles.enableButtonDisabled]}
-                onPress={enableBackup}
-                disabled={isTogglingSync}
-              >
-                <Text style={styles.enableButtonText}>
-                  {isTogglingSync ? "Enabling..." : "Enable Backup"}
-                </Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-        </View>
-      </Modal>
       </>
       )}
     </View>
@@ -657,18 +756,6 @@ const MediaToggle = ({ icon, title, stats, value, onValueChange, disabled }) => 
       disabled={disabled}
     />
   </View>
-);
-
-const BackupTypeOption = ({ icon, title, selected, onPress }) => (
-  <TouchableOpacity style={styles.optionRow} onPress={onPress} activeOpacity={0.82}>
-    <View style={[styles.optionCheckbox, selected && styles.optionCheckboxSelected]}>
-      {selected ? <Ionicons name="checkmark" size={14} color="#FFFFFF" /> : null}
-    </View>
-    <View style={styles.optionIcon}>
-      <Ionicons name={icon} size={19} color="#5B3FFF" />
-    </View>
-    <Text style={styles.optionTitle}>{title}</Text>
-  </TouchableOpacity>
 );
 
 const styles = StyleSheet.create({
@@ -808,7 +895,7 @@ const styles = StyleSheet.create({
   },
   driveMock: {
     width: moderateScale(78),
-    height: moderateScale(48),
+    height: moderateScale(58),
     borderRadius: borderRadius.md,
     backgroundColor: "#E8E8E8",
     alignItems: "center",
@@ -818,6 +905,12 @@ const styles = StyleSheet.create({
     shadowRadius: 10,
     shadowOffset: { width: 0, height: moderateScale(5) },
     elevation: 3,
+  },
+  homeScanText: {
+    marginTop: spacing.xs,
+    color: "#5B3FFF",
+    fontSize: typography.caption,
+    fontWeight: "900",
   },
   checkBubble: {
     position: "absolute",
@@ -1008,87 +1101,6 @@ const styles = StyleSheet.create({
     fontWeight: "800",
     minWidth: moderateScale(30),
   },
-  modalOverlay: {
-    flex: 1,
-    justifyContent: "flex-end",
-    backgroundColor: "rgba(17, 24, 39, 0.42)",
-  },
-  modalDismissArea: {
-    flex: 1,
-  },
-  bottomSheet: {
-    paddingHorizontal: layout.screenPadding,
-    paddingTop: spacing.sm,
-    paddingBottom: spacing.xxl,
-    borderTopLeftRadius: borderRadius.lg,
-    borderTopRightRadius: borderRadius.lg,
-    backgroundColor: "#FFFFFF",
-  },
-  sheetHandle: {
-    alignSelf: "center",
-    width: moderateScale(42),
-    height: moderateScale(4),
-    borderRadius: 999,
-    backgroundColor: "#D1D5DB",
-    marginBottom: spacing.lg,
-  },
-  sheetTitle: {
-    color: "#111827",
-    fontSize: typography.heading,
-    fontWeight: "900",
-  },
-  sheetMessage: {
-    marginTop: spacing.xs,
-    marginBottom: spacing.md,
-    color: "#6B7280",
-    fontSize: typography.body,
-    fontWeight: "600",
-  },
-  optionRow: {
-    minHeight: moderateScale(54),
-    borderRadius: borderRadius.md,
-    borderWidth: 1,
-    borderColor: "#F0EEF8",
-    paddingHorizontal: spacing.md,
-    marginTop: spacing.sm,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: spacing.sm,
-    backgroundColor: "#FFFFFF",
-  },
-  optionCheckbox: {
-    width: moderateScale(22),
-    height: moderateScale(22),
-    borderRadius: moderateScale(6),
-    borderWidth: 1,
-    borderColor: "#C7C4D8",
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "#FFFFFF",
-  },
-  optionCheckboxSelected: {
-    borderColor: "#5B3FFF",
-    backgroundColor: "#5B3FFF",
-  },
-  optionIcon: {
-    width: moderateScale(34),
-    height: moderateScale(34),
-    borderRadius: borderRadius.sm,
-    backgroundColor: "#F4F0FF",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  optionTitle: {
-    color: "#111827",
-    fontSize: typography.body,
-    fontWeight: "800",
-  },
-  validationText: {
-    marginTop: spacing.sm,
-    color: "#DC2626",
-    fontSize: typography.caption,
-    fontWeight: "700",
-  },
   validationBanner: {
     marginHorizontal: layout.screenPadding,
     marginTop: spacing.sm,
@@ -1105,41 +1117,5 @@ const styles = StyleSheet.create({
     color: "#92400E",
     fontSize: typography.caption,
     fontWeight: "800",
-  },
-  sheetActions: {
-    marginTop: spacing.lg,
-    flexDirection: "row",
-    gap: spacing.sm,
-  },
-  cancelButton: {
-    flex: 1,
-    minHeight: moderateScale(46),
-    borderRadius: borderRadius.md,
-    borderWidth: 1,
-    borderColor: "#D1D5DB",
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "#FFFFFF",
-  },
-  cancelButtonText: {
-    color: "#374151",
-    fontSize: typography.body,
-    fontWeight: "800",
-  },
-  enableButton: {
-    flex: 1.35,
-    minHeight: moderateScale(46),
-    borderRadius: borderRadius.md,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "#5B3FFF",
-  },
-  enableButtonDisabled: {
-    opacity: 0.65,
-  },
-  enableButtonText: {
-    color: "#FFFFFF",
-    fontSize: typography.body,
-    fontWeight: "900",
   },
 });

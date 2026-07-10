@@ -22,17 +22,15 @@ import { FlashList } from "@shopify/flash-list";
 // Replace reanimated usage with plain React Native components.
 const Animated = { View: View };
 
-// PHASE 7: Performance monitoring
-let renderCount = 0;
-const performanceMetrics = { lastRenderTime: 0, maxRenderTime: 0, avgRenderTime: 0, renderCount: 0 };
-
 import DateTimePicker from "@react-native-community/datetimepicker";
 import { Ionicons } from "@expo/vector-icons";
 import { useFocusEffect } from "@react-navigation/native";
 import ThemedAvatar from "../../components/common/ThemedAvatar";
 import AppHeader from "../../components/navigation/AppHeader";
 import CachedImage from "../../components/media/CachedImage";
+import FileViewer from "../../components/media/FileViewer";
 import ImageViewer from "../../components/media/ImageViewer";
+import PdfThumbnail from "../../components/media/PdfThumbnail";
 import VideoThumbnail from "../../components/media/VideoThumbnail";
 import {
   FadeInView,
@@ -53,7 +51,7 @@ import { useProfile } from "../../context/ProfileContext";
 import { useTheme } from "../../context/ThemeContext";
 import { borderRadius, layout, spacing, typography } from "../../theme/designSystem";
 import { moderateScale } from "../../theme/responsive";
-import { getImageThumbnailSource, getMediaSource, getMediaUri, prefetchMedia } from "../../utils/media";
+import { getImageThumbnailSource, getMediaSource, getMediaUri } from "../../utils/media";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { getOrCreateVideoThumbnailUri } from "../../utils/videoThumbnails";
 import { galleryService, GalleryThumbnailPipeline } from "../../services/gallery";
@@ -63,6 +61,20 @@ const GRID_GAP = 10;
 
 const getItemFileName = (item) =>
   String(item?.original_file_name || item?.stored_file_name || item?.file_path || item?.path || item?.uri || "");
+
+const getItemContentType = (item) =>
+  String(item?.content_type || item?.mime_type || item?.mimeType || item?.type || "").toLowerCase();
+
+const getFileExtension = (value) => {
+  const match = String(value || "").split("?")[0].toLowerCase().match(/\.([^.\/]+)$/);
+  return match ? match[1] : "";
+};
+
+const isPdfItem = (item) => {
+  const fileName = getItemFileName(item);
+  const contentType = getItemContentType(item);
+  return contentType.includes("pdf") || getFileExtension(fileName || getMediaUri(item)) === "pdf";
+};
 
 const getNormalizedCategory = (item) => {
   return galleryService.getCategory(item);
@@ -208,10 +220,12 @@ const GalleryMediaTile = React.memo(
     isLastItem,
     itemKey,
     getAuthenticatedMediaSource,
+    authToken,
   }) => {
     const fileName = mediaItem.original_file_name || mediaItem.stored_file_name || "Document";
     const mediaUri = getMediaUri(mediaItem);
     const isFile = category === "files";
+    const isPdf = isFile && isPdfItem(mediaItem);
 
     return (
       <TouchableOpacity
@@ -235,18 +249,22 @@ const GalleryMediaTile = React.memo(
         {isFile ? (
           <>
             <View style={styles.cardPreview}>
-              <View
-                style={[
-                  styles.iconLarge,
-                  { backgroundColor: getFileTone(fileName, mediaItem.content_type).bg },
-                ]}
-              >
-                <Ionicons
-                  name={getFileTone(fileName, mediaItem.content_type).icon}
-                  size={moderateScale(32)}
-                  color={getFileTone(fileName, mediaItem.content_type).color}
-                />
-              </View>
+              {isPdf ? (
+                <PdfThumbnail uri={mediaUri} token={authToken} style={styles.mediaPreview} />
+              ) : (
+                <View
+                  style={[
+                    styles.iconLarge,
+                    { backgroundColor: getFileTone(fileName, mediaItem.content_type).bg },
+                  ]}
+                >
+                  <Ionicons
+                    name={getFileTone(fileName, mediaItem.content_type).icon}
+                    size={moderateScale(32)}
+                    color={getFileTone(fileName, mediaItem.content_type).color}
+                  />
+                </View>
+              )}
             </View>
             <View style={styles.cardInfo}>
               <Text style={[styles.fileName, { color: theme.text }]} numberOfLines={1}>
@@ -302,7 +320,8 @@ const GalleryMediaTile = React.memo(
       prevProps.isSelectionMode === nextProps.isSelectionMode &&
       prevProps.mediaItem === nextProps.mediaItem &&
       prevProps.mediaTileSize === nextProps.mediaTileSize &&
-      prevProps.theme === nextProps.theme
+      prevProps.theme === nextProps.theme &&
+      prevProps.authToken === nextProps.authToken
     );
   }
 );
@@ -312,8 +331,6 @@ GalleryMediaTile.displayName = "GalleryMediaTile";
 // PHASE 7: Memoized Highlights FlashList Component
 const HighlightsList = React.memo(
   ({ highlightItems, theme, onViewerOpen, getAuthenticatedMediaSource }) => {
-    if (!highlightItems.length) return null;
-
     const highlightKeyExtractor = useCallback(
       (item, index) => getMediaItemKey(item, index, "highlight"),
       []
@@ -332,6 +349,8 @@ const HighlightsList = React.memo(
       ),
       [onViewerOpen, getAuthenticatedMediaSource]
     );
+
+    if (!highlightItems.length) return null;
 
     return (
       <>
@@ -364,10 +383,6 @@ const HighlightsList = React.memo(
 HighlightsList.displayName = "HighlightsList";
 
 export default function GalleryScreen({ navigation, onOpenMenu }) {
-  // PHASE 7: Performance tracking
-  const renderStartTime = useRef(Date.now());
-  const frameDropCounter = useRef(0);
-
   const {
     viewerProfile,
     mediaItems,
@@ -414,23 +429,18 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
 
     const lastItem = viewableItems[viewableItems.length - 1];
     const prefetchIndex = (lastItem.index ?? 0) + 1;
-    const itemsToPrefetch = filteredItemsRef.current.slice(prefetchIndex, prefetchIndex + 10);
+    const itemsToPrefetch = filteredItemsRef.current.slice(prefetchIndex, prefetchIndex + 4);
 
     if (itemsToPrefetch.length === 0) return;
 
-    // Prefetch old pipeline (backward compatibility)
-    prefetchMedia(itemsToPrefetch, authToken);
-
-    // Prefetch using new unified gallery thumbnail pipeline
-    // Extract media items from grouped structure if needed
     const mediaItems = itemsToPrefetch
       .flatMap((item) => (item.items ? item.items.map((i) => i.mediaItem) : item))
       .filter(Boolean);
 
     GalleryThumbnailPipeline.prefetchThumbnails(mediaItems, ["image", "video"], {
       token: authToken,
-      allowRemoteDownload: true,
-    }).catch((err) => console.debug("[Gallery] Prefetch error:", err));
+      allowRemoteDownload: false,
+    }).catch(() => {});
   }, [authToken]);
 
   const { theme } = useTheme();
@@ -445,6 +455,7 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
   const [isDateReversed, setIsDateReversed] = useState(false);
   const [viewerVisible, setViewerVisible] = useState(false);
   const [viewerIndex, setViewerIndex] = useState(0);
+  const [selectedFile, setSelectedFile] = useState(null);
   const [isMediaLoading, setIsMediaLoading] = useState(false);
   const [mediaLoadError, setMediaLoadError] = useState("");
   const [sceneReady, setSceneReady] = useState(false);
@@ -550,6 +561,12 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
       return getMediaSource(item, authToken);
     },
     [authToken]
+  );
+
+  const getGalleryFileUri = useCallback((item) => getMediaUri(item), []);
+  const getGalleryFileTitle = useCallback(
+    (item) => item?.original_file_name || item?.stored_file_name || "Document",
+    []
   );
 
   const mediaTileSize = useMemo(
@@ -662,10 +679,10 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
       if (category === "images" || category === "videos") {
         openViewer(item);
       } else {
-        navigation.setParams({ mediaTab: "Files" });
+        setSelectedFile(item);
       }
     },
-    [navigation, openViewer]
+    [openViewer]
   );
 
   // PHASE 7: Optimized render callback with minimal dependency coupling
@@ -718,6 +735,7 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
                 isLastItem={isLastItem}
                 itemKey={getMediaItemKey(mediaItem, imageIndex ?? index, item.key)}
                 getAuthenticatedMediaSource={getAuthenticatedMediaSource}
+                authToken={authToken}
               />
             );
           })}
@@ -732,6 +750,7 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
       toggleSelection,
       enterSelectionMode,
       getAuthenticatedMediaSource,
+      authToken,
     ]
   );
 
@@ -879,26 +898,6 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
     }, [viewerVisible])
   );
 
-  // PHASE 7: Performance logging
-  useEffect(() => {
-    const renderTime = Date.now() - renderStartTime.current;
-    performanceMetrics.lastRenderTime = renderTime;
-    performanceMetrics.maxRenderTime = Math.max(performanceMetrics.maxRenderTime, renderTime);
-    performanceMetrics.renderCount += 1;
-    performanceMetrics.avgRenderTime =
-      (performanceMetrics.avgRenderTime * (performanceMetrics.renderCount - 1) + renderTime) /
-      performanceMetrics.renderCount;
-
-    if (renderTime > 16.67) {
-      frameDropCounter.current += 1;
-      if (frameDropCounter.current % 5 === 0) {
-        console.warn(
-          `[PERF] Frame drops detected (${frameDropCounter.current} total). Last: ${renderTime.toFixed(2)}ms`
-        );
-      }
-    }
-  });
-
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
       <StatusBar barStyle={theme.dark ? "light-content" : "dark-content"} />
@@ -935,9 +934,9 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
         keyExtractor={getGalleryListKey}
         showsVerticalScrollIndicator={false}
         contentContainerStyle={styles.scrollContent}
-        initialNumToRender={3}
-        maxToRenderPerBatch={3}
-        windowSize={5}
+        initialNumToRender={6}
+        maxToRenderPerBatch={6}
+        windowSize={7}
         estimatedItemSize={180}
         refreshControl={
           <RefreshControl
@@ -1010,6 +1009,15 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
         getImageUri={getMediaUri}
         getImageSource={getAuthenticatedMediaSource}
         getImageTitle={(item) => item?.original_file_name || item?.stored_file_name || "Image"}
+      />
+
+      <FileViewer
+        file={selectedFile}
+        visible={Boolean(selectedFile)}
+        onClose={() => setSelectedFile(null)}
+        onDelete={canManageMedia ? moveMediaToRecycleBin : null}
+        getFileUri={getGalleryFileUri}
+        getFileTitle={getGalleryFileTitle}
       />
 
       {selectionState.isMode && (

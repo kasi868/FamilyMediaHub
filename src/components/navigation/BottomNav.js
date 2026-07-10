@@ -1,12 +1,10 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Animated, View, Text, StyleSheet, TouchableOpacity } from "react-native";
+import React, { memo, useCallback, useEffect, useMemo, useRef } from "react";
+import { Animated, View, Text, StyleSheet, TouchableOpacity } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useNavigation } from "@react-navigation/native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useProfile } from "../../context/ProfileContext";
 import { useTheme } from "../../context/ThemeContext";
 import { softShadow } from "../media/MediaDesign";
-import { FloatingUploadButton, UploadActionSheet } from "../upload";
 
 const triggerSelectionFeedback = () => {
   try {
@@ -121,15 +119,9 @@ const BottomNav = memo(function BottomNav({ activeTab, navigation: tabNavigation
   const navigation = tabNavigation || fallbackNavigation;
   const insets = useSafeAreaInsets();
   const { theme } = useTheme();
-  const { canManageMedia } = useProfile();
   const focusedTab = useMemo(() => getFocusedTab(activeTab, state), [activeTab, state]);
   const currentRouteName = useMemo(() => state?.routes?.[state.index]?.name, [state]);
   const isOnGalleryRoute = currentRouteName === "Gallery";
-  const showUploadShortcut = useMemo(
-    () => !["BackupDashboard", "BackupSettings"].includes(focusedTab),
-    [focusedTab]
-  );
-  const [uploadOptionsVisible, setUploadOptionsVisible] = useState(false);
 
   const bottomNavStyle = useMemo(
     () => [
@@ -143,60 +135,24 @@ const BottomNav = memo(function BottomNav({ activeTab, navigation: tabNavigation
     [insets.bottom, theme.isDark]
   );
 
-  const openUploadOptions = useCallback(() => {
-    triggerSelectionFeedback();
-    setUploadOptionsVisible(true);
-  }, []);
-  const closeUploadOptions = useCallback(() => setUploadOptionsVisible(false), []);
-  const handleUploadOption = useCallback(
-    (category) => {
-      closeUploadOptions();
-      if (!canManageMedia) {
-        Alert.alert("View only", "Switch back to your own account to upload media.");
-        return;
-      }
-      const rootNavigation = navigation.getParent?.() || navigation;
-      rootNavigation.navigate("Upload", { category, openPicker: true });
-    },
-    [canManageMedia, closeUploadOptions, navigation]
-  );
-
   return (
-    <>
-      <View style={bottomNavStyle}>
-        {tabs.map((tab) => {
-          const isActive =
-            focusedTab === tab.id ||
-            (tab.id === "BackupSettings" && focusedTab === "BackupDashboard");
-          return (
-            <NavTabButton
-              key={tab.id}
-              isActive={isActive}
-              navigation={navigation}
-              tab={tab}
-              theme={theme}
-              isOnGalleryRoute={isOnGalleryRoute}
-            />
-          );
-        })}
-      </View>
-
-      {showUploadShortcut ? (
-        <FloatingUploadButton
-          bottom={Math.max(insets.bottom + 86, 96)}
-          color={theme.primary}
-          disabled={!canManageMedia}
-          onPress={openUploadOptions}
-        />
-      ) : null}
-
-      <UploadActionSheet
-        visible={uploadOptionsVisible}
-        disabled={!canManageMedia}
-        onClose={closeUploadOptions}
-        onSelect={handleUploadOption}
-      />
-    </>
+    <View style={bottomNavStyle}>
+      {tabs.map((tab) => {
+        const isActive =
+          focusedTab === tab.id ||
+          (tab.id === "BackupSettings" && focusedTab === "BackupDashboard");
+        return (
+          <NavTabButton
+            key={tab.id}
+            isActive={isActive}
+            navigation={navigation}
+            tab={tab}
+            theme={theme}
+            isOnGalleryRoute={isOnGalleryRoute}
+          />
+        );
+      })}
+    </View>
   );
 });
 

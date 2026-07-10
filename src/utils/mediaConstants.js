@@ -1,6 +1,20 @@
 export const SUPPORTED_IMAGE_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp", "heic", "heif", "gif"]);
 export const SUPPORTED_VIDEO_EXTENSIONS = new Set(["mp4", "mov", "m4v", "mkv", "avi", "webm", "3gp"]);
-export const SUPPORTED_FILE_EXTENSIONS = new Set(["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "zip"]);
+export const SUPPORTED_FILE_EXTENSIONS = new Set([
+  "pdf",
+  "doc",
+  "docx",
+  "xls",
+  "xlsx",
+  "ppt",
+  "pptx",
+  "txt",
+  "csv",
+  "rtf",
+  "zip",
+  "rar",
+  "7z",
+]);
 
 export const BLOCKED_FILE_EXTENSIONS = new Set([
   "ts",

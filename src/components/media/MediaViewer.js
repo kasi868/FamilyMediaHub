@@ -192,8 +192,6 @@ export const useMediaNavigation = ({ items, initialIndex, visible, listRef, widt
     (event) => {
       const nextIndex = Math.round(event.nativeEvent.contentOffset.x / width);
       if (nextIndex >= 0 && nextIndex < items.length) {
-        console.log("[SWIPE_END]", { index: nextIndex });
-        console.log("[IMAGE_INDEX]", nextIndex);
         setCurrentIndex(nextIndex);
       }
     },
@@ -317,12 +315,6 @@ const MediaViewerPage = memo(function MediaViewerPage({
 
     loadVideoProgress(progressOwner, item, { token: authToken }).then((progress) => {
       if (cancelled) return;
-      console.log("[MediaViewer] Video resume progress loaded", {
-        itemId,
-        hasProgress: Boolean(progress),
-        positionSeconds: progress?.positionSeconds,
-        durationSeconds: progress?.durationSeconds,
-      });
       setSavedProgress(progress);
       setResumeChoice(progress ? null : "beginning");
       setProgressLoading(false);
@@ -373,11 +365,6 @@ const MediaViewerPage = memo(function MediaViewerPage({
   const handleFatalPlaybackError = useCallback((error) => {
     if (!isActiveVideo) return;
     const transientStop = isTransientPlaybackStop(error);
-    console.log("[MediaViewer] Recovering video player after fatal load error", {
-      itemId,
-      error: error?.message || String(error),
-      transientStop,
-    });
     const maxRecoveries = transientStop ? 3 : 1;
     if (recoveryCountRef.current >= maxRecoveries) {
       return;
@@ -511,7 +498,7 @@ const MediaViewerPage = memo(function MediaViewerPage({
             placeholder={posterSource}
             style={imageStyle}
             contentFit="contain"
-            transition={220}
+            transition={80}
           />
         </ZoomableMedia>
       </View>
@@ -526,6 +513,11 @@ export default function MediaViewer({
   visible,
   onClose,
   onDelete,
+  onRestore,
+  deleteLabel = "Delete",
+  deleteConfirmTitle = "Move to Recycle Bin",
+  deleteConfirmMessage = "This item will be moved to Recycle Bin.",
+  deleteConfirmAction = "Move",
   getImageUri,
   getImageSource,
   getImageTitle,
@@ -774,10 +766,10 @@ export default function MediaViewer({
     }
 
     setMenuVisible(false);
-    Alert.alert("Move to Recycle Bin", "This item will be moved to Recycle Bin.", [
+    Alert.alert(deleteConfirmTitle, deleteConfirmMessage, [
       { text: "Cancel", style: "cancel" },
       {
-        text: "Move",
+        text: deleteConfirmAction,
         style: "destructive",
         onPress: () => {
           onDelete(activeItem);
@@ -785,7 +777,25 @@ export default function MediaViewer({
         },
       },
     ]);
-  }, [activeItem, handleClose, onDelete]);
+  }, [activeItem, deleteConfirmAction, deleteConfirmMessage, deleteConfirmTitle, handleClose, onDelete]);
+
+  const handleRestore = useCallback(() => {
+    if (!activeItem || !onRestore) {
+      return;
+    }
+
+    setMenuVisible(false);
+    Alert.alert("Restore Item", "Restore this item from the Recycle Bin?", [
+      { text: "Cancel", style: "cancel" },
+      {
+        text: "Restore",
+        onPress: () => {
+          onRestore(activeItem);
+          handleClose();
+        },
+      },
+    ]);
+  }, [activeItem, handleClose, onRestore]);
 
   const handleMenuToggle = useCallback(() => {
     setMenuVisible((current) => !current);
@@ -797,7 +807,6 @@ export default function MediaViewer({
   }, [resetAutoHide]);
 
   const handleScrollBeginDrag = useCallback(() => {
-    console.log("[SWIPE_START]", { index: currentIndex });
   }, [currentIndex]);
 
   const handleFavorite = useCallback(() => {
@@ -937,7 +946,13 @@ export default function MediaViewer({
               {onDelete ? (
                 <TouchableOpacity style={styles.menuItem} onPress={handleDelete}>
                   <Ionicons name="trash-outline" size={18} color="#FCA5A5" />
-                  <Text style={[styles.menuText, styles.deleteText]}>Delete</Text>
+                  <Text style={[styles.menuText, styles.deleteText]}>{deleteLabel}</Text>
+                </TouchableOpacity>
+              ) : null}
+              {onRestore ? (
+                <TouchableOpacity style={styles.menuItem} onPress={handleRestore}>
+                  <Ionicons name="refresh-outline" size={18} color="#86EFAC" />
+                  <Text style={[styles.menuText, styles.restoreText]}>Restore</Text>
                 </TouchableOpacity>
               ) : null}
             </View>
@@ -973,7 +988,13 @@ export default function MediaViewer({
           {onDelete ? (
             <TouchableOpacity style={styles.actionButton} onPress={handleDelete}>
               <Ionicons name="trash-outline" size={26} color="#FCA5A5" />
-              <Text style={[styles.actionLabel, styles.deleteText]}>Delete</Text>
+              <Text style={[styles.actionLabel, styles.deleteText]}>{deleteLabel}</Text>
+            </TouchableOpacity>
+          ) : null}
+          {onRestore ? (
+            <TouchableOpacity style={styles.actionButton} onPress={handleRestore}>
+              <Ionicons name="refresh-outline" size={26} color="#86EFAC" />
+              <Text style={[styles.actionLabel, styles.restoreText]}>Restore</Text>
             </TouchableOpacity>
           ) : null}
           <TouchableOpacity
@@ -1114,5 +1135,8 @@ const styles = StyleSheet.create({
   },
   deleteText: {
     color: "#FCA5A5",
+  },
+  restoreText: {
+    color: "#86EFAC",
   },
 });

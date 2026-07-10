@@ -19,7 +19,21 @@ export const uploadCategoryAliases = {
 
 export const allowedImageExtensions = ["jpg", "jpeg", "png", "webp", "heic", "heif", "gif"];
 export const allowedVideoExtensions = ["mp4", "mov", "m4v", "avi", "mkv", "webm", "3gp"];
-export const allowedFileExtensions = ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "zip"];
+export const allowedFileExtensions = [
+  "pdf",
+  "doc",
+  "docx",
+  "xls",
+  "xlsx",
+  "ppt",
+  "pptx",
+  "txt",
+  "csv",
+  "rtf",
+  "zip",
+  "rar",
+  "7z",
+];
 
 export const filePickerMimeTypes = [
   "application/pdf",
@@ -30,7 +44,12 @@ export const filePickerMimeTypes = [
   "application/vnd.ms-powerpoint",
   "application/vnd.openxmlformats-officedocument.presentationml.presentation",
   "text/plain",
+  "text/csv",
+  "application/rtf",
   "application/zip",
+  "application/x-zip-compressed",
+  "application/vnd.rar",
+  "application/x-7z-compressed",
 ];
 
 const allowedFileMimeTypes = new Set(filePickerMimeTypes);

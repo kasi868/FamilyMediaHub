@@ -216,7 +216,7 @@ export function useBackupAutoSync({ authToken, currentUser, parentDevices, refre
         hook: "useBackupAutoSync",
         hasToken: Boolean(authToken),
         userId: currentUser?.id,
-        enabled: settings.enabled,
+        enabled: settings.autoSyncEnabled,
         platform: Platform.OS,
       });
 
@@ -224,7 +224,7 @@ export function useBackupAutoSync({ authToken, currentUser, parentDevices, refre
         return;
       }
 
-      if (!settings.enabled) {
+      if (!settings.autoSyncEnabled) {
         await stopScheduler();
         return;
       }

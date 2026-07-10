@@ -59,7 +59,6 @@ export default function VideoPlayer({
   const resolvedFullscreenOptions = fullscreenOptions ?? { enable: fullscreen ?? allowsFullscreen };
   const videoSource = useMemo(() => getVideoSource(source), [source]);
   const player = useVideoPlayer(videoSource, (videoPlayer) => {
-    console.log("[PLAYER_CREATED]");
     videoPlayer.loop = loop;
     videoPlayer.muted = muted;
     videoPlayer.bufferOptions = {
@@ -128,8 +127,6 @@ export default function VideoPlayer({
       } catch {
         // Ignore player teardown races.
       }
-
-      console.log("[PLAYER_DESTROYED]");
     };
   }, [player]);
 
@@ -154,16 +151,22 @@ export default function VideoPlayer({
       return;
     }
 
+    if (player.status !== "readyToPlay") {
+      return;
+    }
+
     try {
       player.currentTime = seekSeconds;
       setCurrentTime(seekSeconds);
       initialSeekAppliedRef.current = true;
-      console.log("[VideoPlayer] Applied resume seek", { seekSeconds });
     } catch (error) {
-      initialSeekAppliedRef.current = true;
-      console.log("[VideoPlayer] Resume seek failed", error?.message || error);
+      logDiagnostics("player_initial_seek_failed", {
+        error: error?.message || String(error),
+        seekSeconds,
+        uri: videoSource?.uri,
+      });
     }
-  }, [initialPositionSeconds, player]);
+  }, [initialPositionSeconds, player, videoSource?.uri]);
 
   useEffect(() => {
     player.loop = loop;
@@ -181,7 +184,7 @@ export default function VideoPlayer({
           player.play();
         }
       } catch (error) {
-        console.log("[VideoPlayer] Initial play() error:", error?.message);
+        // Initial autoplay can fail depending on platform playback policy.
       }
       return undefined;
     }
@@ -380,7 +383,7 @@ export default function VideoPlayer({
         player.play();
       }
     } catch (error) {
-      console.log("[VideoPlayer] Toggle playback failed", error?.message || error);
+      // Ignore transient playback toggle failures.
     }
   }, [onControlsInteraction, player]);
 
@@ -393,7 +396,7 @@ export default function VideoPlayer({
       setCurrentTime(nextTime);
       setControlsVisible(true);
     } catch (error) {
-      console.log("[VideoPlayer] Seek failed", error?.message || error);
+      // Ignore transient seek failures.
     }
   }, [onControlsInteraction, player]);
 

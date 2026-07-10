@@ -1,4 +1,5 @@
 import {
+  discoverBackend,
   getActiveBackendBaseUrl,
   getCurrentBackendBaseUrl,
 } from "./backendDiscoveryService";
@@ -118,12 +119,12 @@ export async function apiRequest(endpoint, options = {}) {
   };
   const isBackupEndpoint = String(endpoint || "").startsWith("/backup/");
 
-  try {
+  const executeRequest = async (baseUrl) => {
     if (isBackupEndpoint) {
       backupApiLogger.backup("BACKUP_HTTP_REQUEST", {
         ...backupLogContext,
         httpMethod: requestOptions.method,
-        endpoint: `${apiBaseUrl}${endpoint}`,
+        endpoint: `${baseUrl}${endpoint}`,
         requestBody: requestLogBody,
         requestHeaders: requestLogHeaders,
       });
@@ -134,13 +135,13 @@ export async function apiRequest(endpoint, options = {}) {
       endpoint,
       hasToken: Boolean(token),
     });
-    const response = await fetch(`${apiBaseUrl}${endpoint}`, requestOptions);
+    const response = await fetch(`${baseUrl}${endpoint}`, requestOptions);
     const payload = await parseResponse(response);
     if (isBackupEndpoint) {
       backupApiLogger.backup("BACKUP_HTTP_RESPONSE", {
         ...backupLogContext,
         httpMethod: requestOptions.method,
-        endpoint: `${apiBaseUrl}${endpoint}`,
+        endpoint: `${baseUrl}${endpoint}`,
         requestBody: requestLogBody,
         responseBody: payload,
         statusCode: response.status,
@@ -152,6 +153,10 @@ export async function apiRequest(endpoint, options = {}) {
       status: response.status,
     });
     return payload;
+  };
+
+  try {
+    return await executeRequest(apiBaseUrl);
   } catch (error) {
     if (isBackupEndpoint) {
       backupApiLogger.backupError("BACKUP_HTTP_FAILED", {
@@ -176,6 +181,13 @@ export async function apiRequest(endpoint, options = {}) {
     }
 
     if (error?.message === "Network request failed" || error instanceof TypeError) {
+      if (String(requestOptions.method || "GET").toUpperCase() === "GET") {
+        const discovery = await discoverBackend({ force: true, keepExistingOnFailure: false }).catch(() => null);
+        if (discovery?.baseUrl && discovery.baseUrl !== apiBaseUrl) {
+          return executeRequest(discovery.baseUrl);
+        }
+      }
+
       throw new Error(
         `Unable to reach the server at ${apiBaseUrl}. Check that the device is running and your phone is on the same Wi-Fi/network.`
       );

@@ -182,8 +182,6 @@ const MediaTabs = React.memo(function MediaTabs({ navigation, route }) {
   const [animationEnabled, setAnimationEnabled] = React.useState(false);
   const routes = React.useMemo(() => MEDIA_ROUTES, []);
   const [loadedRoutes, setLoadedRoutes] = React.useState(() => [routes[getMediaRouteIndex(targetMediaTab)]?.key || "Gallery"]);
-  const tabRenderCount = React.useRef(0);
-  const tabSwitchRef = React.useRef(null);
   const isSwipeRef = React.useRef(false);
   const swipeResetTimerRef = React.useRef(null);
   const touchResetTimerRef = React.useRef(null);
@@ -215,16 +213,7 @@ const MediaTabs = React.memo(function MediaTabs({ navigation, route }) {
   const openMenu = React.useCallback(() => setMenuVisible(true), []);
   const closeMenu = React.useCallback(() => setMenuVisible(false), []);
 
-  tabRenderCount.current += 1;
-
-  console.log("MediaTabs Render", {
-    index,
-    targetMediaTab,
-    params: route.params,
-  });
-
   React.useEffect(() => {
-    console.log("[Perf] MediaTabs mounted", { renderCount: tabRenderCount.current, initialTab: targetMediaTab });
     return () => {
       if (swipeResetTimerRef.current) {
         clearTimeout(swipeResetTimerRef.current);
@@ -232,7 +221,6 @@ const MediaTabs = React.memo(function MediaTabs({ navigation, route }) {
       if (touchResetTimerRef.current) {
         clearTimeout(touchResetTimerRef.current);
       }
-      console.log("[Perf] MediaTabs unmounted", { finalTab: routes[latestIndexRef.current]?.key });
     };
   }, [routes]);
 
@@ -240,8 +228,6 @@ const MediaTabs = React.memo(function MediaTabs({ navigation, route }) {
     if (targetIndex === index) {
       return;
     }
-
-    console.log("targetMediaTab effect", { targetMediaTab, index, targetIndex });
 
     // Params-driven change: disable animation
     if (!isSwipeRef.current) {
@@ -289,7 +275,6 @@ const MediaTabs = React.memo(function MediaTabs({ navigation, route }) {
   const renderScene = React.useCallback(
     ({ route: mediaRoute }) => {
       const isLoaded = loadedRoutes.includes(mediaRoute.key);
-      console.log("[Perf] TabView.renderScene", { route: mediaRoute.key, isLoaded, activeIndex: index });
       if (!isLoaded) {
         return <View style={styles.scene} />;
       }

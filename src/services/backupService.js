@@ -6,10 +6,16 @@ import { BACKUP_QUEUE_STATUS, backupQueueMetaStore, backupQueueStore } from "./b
 import { mediaFilterService } from "./media/MediaFilterService";
 import { createBackupLogger } from "../utils/backupLogger";
 import { mediaService } from "./mediaService";
+import { backupMediaEvents } from "./backupMediaEvents";
+import { galleryCacheManager } from "./gallery/GalleryCacheManager";
 import { getFileExtensionFromUri, normalizeUploadUri } from "../utils/fileUtils";
 
 const STOPPED_REASON = "auto sync is disabled";
+const ITEM_CANCELED_REASON = "backup item canceled";
+const ITEM_PAUSED_REASON = "backup item paused";
 const logger = createBackupLogger("BackupService");
+const activeUploadControllers = new Map();
+const canceledUploadItemIds = new Set();
 
 const getUploadId = (response) =>
   response?.upload_id || response?.uploadId || response?.id || null;
@@ -41,6 +47,57 @@ const throwIfStopped = async (options = {}) => {
     error.name = "SyncStoppedError";
     throw error;
   }
+};
+
+const createQueueStopError = (message, name) => {
+  const error = new Error(message);
+  error.name = name;
+  return error;
+};
+
+const throwIfQueueItemStopped = async (itemId) => {
+  if (!itemId) {
+    return;
+  }
+
+  const latest = await backupQueueStore.getById(itemId);
+  if (latest?.status === BACKUP_QUEUE_STATUS.CANCELED) {
+    throw createQueueStopError(ITEM_CANCELED_REASON, "ItemCanceledError");
+  }
+
+  if (latest?.status === BACKUP_QUEUE_STATUS.PAUSED) {
+    throw createQueueStopError(ITEM_PAUSED_REASON, "ItemPausedError");
+  }
+};
+
+const createItemUploadSignal = (itemId, parentSignal) => {
+  if (typeof AbortController === "undefined") {
+    return {
+      signal: parentSignal,
+      cleanup: () => {},
+    };
+  }
+
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+
+  if (parentSignal?.aborted) {
+    abort();
+  } else {
+    parentSignal?.addEventListener?.("abort", abort, { once: true });
+  }
+
+  activeUploadControllers.set(itemId, controller);
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      parentSignal?.removeEventListener?.("abort", abort);
+      if (activeUploadControllers.get(itemId) === controller) {
+        activeUploadControllers.delete(itemId);
+      }
+    },
+  };
 };
 
 const normalizeBackupItem = (item = {}) => {
@@ -107,6 +164,7 @@ const createBackupInitBody = (item, sha256Hash) => ({
   duration: item.duration || 0,
   original_path: item.local_uri || item.file_name,
   child_id: item.child_id || undefined,
+  metadata: item.backup_metadata || undefined,
 });
 
 const isStaleUploadSessionError = (error) => {
@@ -152,6 +210,22 @@ const getBackupLogContext = (item = {}, extra = {}) => ({
   fileSize: Number(item.file_size || item.fileSize || item.size || 0) || null,
   ...extra,
 });
+
+const notifyBackupMediaCompleted = (item, context = {}) => {
+  try {
+    mediaService.clearCache();
+    galleryCacheManager.clear();
+    backupMediaEvents.emitCompleted({
+      item,
+      completedAt: new Date().toISOString(),
+      ...context,
+    });
+  } catch (err) {
+    logger.backupError("BACKUP_MEDIA_REFRESH_NOTIFY_FAILED", getBackupLogContext(item, {
+      responseBody: err?.message || String(err),
+    }));
+  }
+};
 
 const initBackupUpload = async (item, sha256Hash, token) => {
   const body = createBackupInitBody(item, sha256Hash);
@@ -389,11 +463,32 @@ export const backupService = {
   getFileStatus: async (sha256Hash, token, deviceId) =>
     apiRequest(ENDPOINTS.backup.fileStatus(sha256Hash, deviceId), { token }),
 
+  cancelQueueItem: async (itemId) => {
+    await backupQueueStore.init();
+    const canceledItem = await backupQueueStore.update(itemId, {
+      status: BACKUP_QUEUE_STATUS.CANCELED,
+      error: "",
+    });
+    const activeController = activeUploadControllers.get(itemId);
+    if (activeController) {
+      canceledUploadItemIds.add(itemId);
+      activeController.abort?.();
+    }
+    return canceledItem;
+  },
+
   enqueueAssets: async (assets, defaults = {}) => {
     await backupQueueStore.init();
     await backupQueueStore.clearInvalidZeroByte();
+    const existingItems = await backupQueueStore.getAll();
+    const existingDedupKeys = new Set(
+      existingItems.map((item) => item.dedup_key).filter(Boolean)
+    );
+    const newAssets = mediaFilterService
+      .filterSupported(assets)
+      .filter((asset) => !asset.dedup_key || !existingDedupKeys.has(asset.dedup_key));
     const queuedItems = await backupQueueStore.upsertMany(
-      mediaFilterService.filterSupported(assets).map((asset) =>
+      newAssets.map((asset) =>
         backupQueueStore.createItem(asset, defaults)
       )
     );
@@ -408,24 +503,34 @@ export const backupService = {
 
   syncQueueItem: async (item, token, options = {}) => {
     logger.backup("BACKUP_QUEUE_STARTED", getBackupLogContext(item));
-    await throwIfStopped(options);
-    await backupService.checkHealth(token);
-    await throwIfStopped(options);
 
     let current = item;
+    const itemUploadSignal = createItemUploadSignal(current.id, options.signal);
+    const runOptions = {
+      ...options,
+      signal: itemUploadSignal.signal,
+    };
     const emitProgress = (progress) => options.onProgress?.({ item: current, ...progress });
 
     try {
+      await throwIfStopped(runOptions);
+      await throwIfQueueItemStopped(current.id);
+      await backupService.checkHealth(token, { signal: runOptions.signal });
+      await throwIfStopped(runOptions);
+      await throwIfQueueItemStopped(current.id);
+
       current = await resolveBackupItemFile(current);
+      await throwIfQueueItemStopped(current.id);
 
       current = await backupQueueStore.update(current.id, {
         status: BACKUP_QUEUE_STATUS.UPLOADING,
         error: "",
       });
 
-      await throwIfStopped(options);
+      await throwIfStopped(runOptions);
+      await throwIfQueueItemStopped(current.id);
 
-      const sha256Hash = await computeFileHash(current, emitProgress, options);
+      const sha256Hash = await computeFileHash(current, emitProgress, runOptions);
       current = await backupQueueStore.update(current.id, { sha256_hash: sha256Hash });
       logger.backup("BACKUP_FILE_HASH_READY", getBackupLogContext(current, {
         sha256: sha256Hash,
@@ -439,7 +544,8 @@ export const backupService = {
         throw new Error("Backup upload requires a readable local file size before initialization.");
       }
 
-      await throwIfStopped(options);
+      await throwIfStopped(runOptions);
+      await throwIfQueueItemStopped(current.id);
 
       if (sha256Hash) {
         try {
@@ -450,18 +556,21 @@ export const backupService = {
             existing?.exists === true;
 
           if (existingComplete) {
-            return backupQueueStore.update(current.id, {
+            const completedExisting = await backupQueueStore.update(current.id, {
               status: BACKUP_QUEUE_STATUS.COMPLETE,
               bytes_received: current.file_size,
               completed_at: new Date().toISOString(),
             });
+            notifyBackupMediaCompleted(completedExisting, { source: "existing_file_status" });
+            return completedExisting;
           }
         } catch (error) {
           // A miss here just means the backend does not already have the file.
         }
       }
 
-      await throwIfStopped(options);
+      await throwIfStopped(runOptions);
+      await throwIfQueueItemStopped(current.id);
 
       let uploadId = current.upload_id;
       let bytesReceived = Number(current.bytes_received || 0);
@@ -489,6 +598,7 @@ export const backupService = {
             responseBody: initResponse,
             statusCode: 201,
           }));
+          notifyBackupMediaCompleted(completedDuplicate || current, { source: "already_exists" });
           return { current: completedDuplicate, bytesReceived: Number(completedDuplicate.bytes_received || 0), uploadId: null, alreadyComplete: true };
         }
 
@@ -553,16 +663,18 @@ export const backupService = {
       const fileSize = Number(current.file_size || 0);
 
       const uploadChunks = async () => {
+        await throwIfQueueItemStopped(current.id);
         const uploader = new ChunkUploader({ chunkSize: DEFAULT_CHUNK_SIZE });
         const uploadResult = await uploader.uploadKnownSize({
           item: current,
           uploadId,
           token,
           startAt: bytesReceived,
-          signal: options.signal,
+          signal: runOptions.signal,
           onProgress: emitProgress,
         });
         bytesReceived = uploadResult.bytesReceived;
+        await throwIfQueueItemStopped(current.id);
         current = await backupQueueStore.update(current.id, { bytes_received: bytesReceived });
       };
 
@@ -586,7 +698,8 @@ export const backupService = {
         }
       }
 
-      await throwIfStopped(options);
+      await throwIfStopped(runOptions);
+      await throwIfQueueItemStopped(current.id);
 
       const completeContext = getBackupLogContext(current, {
         uploadId,
@@ -649,17 +762,32 @@ export const backupService = {
           thumbnailEndpoint: completedItem?.id ? ENDPOINTS.backup.file(completedItem.id) : null,
         },
       }));
-      try {
-        mediaService.clearCache();
-      } catch (err) {
-        logger.backupError("BACKUP_CLEAR_MEDIA_CACHE_FAILED", getBackupLogContext(completedItem, {
-          responseBody: err?.message || String(err),
-        }));
-      }
+      notifyBackupMediaCompleted(completedItem, { source: "upload_complete", uploadId });
       await cleanupReadableBackupFile(current);
       return completedItem;
     } catch (error) {
-      if (error?.name === "AbortError" || error?.name === "SyncStoppedError" || error?.message === STOPPED_REASON) {
+      if (
+        error?.name === "AbortError" ||
+        error?.name === "SyncStoppedError" ||
+        error?.name === "ItemCanceledError" ||
+        error?.name === "ItemPausedError" ||
+        error?.message === STOPPED_REASON
+      ) {
+        const latest = await backupQueueStore.getById(current.id).catch(() => null);
+        if (canceledUploadItemIds.has(current.id)) {
+          return backupQueueStore.update(current.id, {
+            status: BACKUP_QUEUE_STATUS.CANCELED,
+            error: "",
+          });
+        }
+
+        if (
+          latest?.status === BACKUP_QUEUE_STATUS.CANCELED ||
+          latest?.status === BACKUP_QUEUE_STATUS.PAUSED
+        ) {
+          return latest;
+        }
+
         await backupQueueStore.update(current.id, {
           status: BACKUP_QUEUE_STATUS.PENDING,
           error: "",
@@ -679,6 +807,9 @@ export const backupService = {
         next_retry_at: new Date(Date.now() + Math.min(5 * 60 * 1000, 2000 * 2 ** Number(current.attempts || 0))).toISOString(),
       });
       throw error;
+    } finally {
+      canceledUploadItemIds.delete(current.id);
+      itemUploadSignal.cleanup();
     }
   },
 
@@ -708,10 +839,17 @@ export const backupService = {
         }
 
         const result = await backupService.syncQueueItem(latest, token, options);
-        completed.push(result);
+        if (result?.status === BACKUP_QUEUE_STATUS.COMPLETE) {
+          completed.push(result);
+        }
         return result;
       } catch (error) {
-        if (error?.name === "SyncStoppedError" || error?.message === STOPPED_REASON) {
+        if (
+          error?.name === "SyncStoppedError" ||
+          error?.name === "ItemCanceledError" ||
+          error?.name === "ItemPausedError" ||
+          error?.message === STOPPED_REASON
+        ) {
           return null;
         }
 

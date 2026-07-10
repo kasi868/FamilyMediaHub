@@ -25,5 +25,5 @@ export const getDefaultAuthenticatedRoute = (user) => {
     return "AuthProfile";
   }
 
-  return "Welcome";
+  return "AuthProfile";
 };
