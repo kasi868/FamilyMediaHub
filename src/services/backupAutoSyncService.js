@@ -1,8 +1,10 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as MediaLibrary from "expo-media-library";
+import { Platform } from "react-native";
+import { getCurrentBackendBaseUrl } from "./backendDiscoveryService";
 import { backupService } from "./backupService";
 import { backupFileScanService } from "./backupFileScanService";
-import { backupQueueMetaStore, backupQueueStore } from "./backupQueueStore";
+import { BACKUP_QUEUE_STATUS, backupQueueMetaStore, backupQueueStore } from "./backupQueueStore";
 import {
   checkMediaLibraryPermissions,
   ensureMediaLibraryPermissions,
@@ -20,6 +22,7 @@ const SETTINGS_KEY = "@family-media-hub/backup-autosync-settings";
 const LAST_PERMISSION_TYPE_KEY = "@family-media-hub/backup-autosync-last-limited-type";
 const DEFAULT_SCAN_LIMIT = 10000;
 const SCAN_PAGE_SIZE = 250;
+const IOS_SCAN_PAGE_SIZE = 100;
 const HEALTH_TIMEOUT_MS = 3000;
 const STOPPED_REASON = "auto sync is disabled";
 const logger = createBackupLogger("BackupScan");
@@ -158,6 +161,10 @@ const getResolvedAssetUri = (asset, info = asset) =>
   ) || null;
 
 const getDetailedAssetInfo = async (asset) => {
+  if (Platform.OS === "ios") {
+    return asset;
+  }
+
   if (!MediaLibrary?.getAssetInfoAsync) {
     return asset;
   }
@@ -512,8 +519,10 @@ const scanMediaAssets = async (settings, options = {}) => {
     };
   }
 
+  const scanPageSize = Platform.OS === "ios" ? IOS_SCAN_PAGE_SIZE : SCAN_PAGE_SIZE;
+
   if (__DEV__) {
-    logger.info("Scan started", { types: scanTypes.join(","), pageSize: SCAN_PAGE_SIZE });
+    logger.info("Scan started", { types: scanTypes.join(","), pageSize: scanPageSize });
   }
 
   const limit = Math.max(1, Number(settings.scanLimit || DEFAULT_SCAN_LIMIT));
@@ -534,7 +543,7 @@ const scanMediaAssets = async (settings, options = {}) => {
 
       try {
         const queryOptions = {
-          first: Math.min(SCAN_PAGE_SIZE, limit - discovered.length),
+          first: Math.min(scanPageSize, limit - discovered.length),
           after,
           mediaType: [getMediaLibraryTypeValue(scanType)],
         };
@@ -707,6 +716,93 @@ const getAssetTypeStats = (assets) => {
   return stats;
 };
 
+const getExistingQueueItem = (asset, maps) =>
+  maps.byId.get(asset.id) || (asset.dedup_key ? maps.byDedupKey.get(asset.dedup_key) : null);
+
+const createQueueRefreshPatch = (existing, asset, defaults = {}) => {
+  const updates = {};
+
+  if (existing.local_uri !== asset.uri) updates.local_uri = asset.uri;
+  if (existing.file_name !== asset.fileName && asset.fileName) updates.file_name = asset.fileName;
+  if (existing.original_file_name !== asset.originalFileName && asset.originalFileName) {
+    updates.original_file_name = asset.originalFileName;
+  }
+  if (asset.file_size && existing.file_size !== asset.file_size) updates.file_size = asset.file_size;
+  if (asset.content_type && existing.content_type !== asset.content_type) updates.content_type = asset.content_type;
+  if (asset.kind && existing.kind !== asset.kind) updates.kind = asset.kind;
+  if (asset.duration > 0 && existing.duration !== asset.duration) updates.duration = asset.duration;
+  if (asset.dedup_key && existing.dedup_key !== asset.dedup_key) updates.dedup_key = asset.dedup_key;
+  if (asset.backup_metadata) updates.backup_metadata = asset.backup_metadata;
+  if (defaults.device_id && existing.device_id !== defaults.device_id) updates.device_id = defaults.device_id;
+  if (defaults.child_id && existing.child_id !== defaults.child_id) updates.child_id = defaults.child_id;
+
+  return updates;
+};
+
+const prepareScannedAssetsForQueue = async (scanResult, { deviceId, childId, settings, requeueCompleted = false } = {}) => {
+  await backupQueueStore.init();
+  const allQueued = await backupQueueStore.getAll();
+  const maps = {
+    byId: new Map(),
+    byDedupKey: new Map(),
+  };
+
+  for (const item of allQueued) {
+    maps.byId.set(item.id, item);
+    if (item.dedup_key) {
+      maps.byDedupKey.set(item.dedup_key, item);
+    }
+  }
+
+  const newAssets = [];
+  const queueUpdates = [];
+  let requeuedCount = 0;
+
+  for (const asset of scanResult.assets) {
+    if (!(await isAutoSyncEnabled(settings))) {
+      return { stopped: true };
+    }
+
+    const existing = getExistingQueueItem(asset, maps);
+
+    if (!existing) {
+      newAssets.push(asset);
+      continue;
+    }
+
+    const updates = createQueueRefreshPatch(existing, asset, { device_id: deviceId, child_id: childId });
+
+    if (requeueCompleted && existing.status === BACKUP_QUEUE_STATUS.COMPLETE) {
+      Object.assign(updates, {
+        status: BACKUP_QUEUE_STATUS.PENDING,
+        upload_id: null,
+        bytes_received: 0,
+        error: "",
+        attempts: 0,
+        next_retry_at: null,
+        last_error_code: "",
+        completed_at: null,
+      });
+      requeuedCount += 1;
+    }
+
+    if (Object.keys(updates).length > 0) {
+      queueUpdates.push(backupQueueStore.update(existing.id, updates));
+    }
+  }
+
+  const queued = await backupService.enqueueAssets(newAssets, {
+    device_id: deviceId,
+    child_id: childId,
+  });
+
+  if (queueUpdates.length > 0) {
+    await Promise.all(queueUpdates);
+  }
+
+  return { queued, requeuedCount, stopped: false };
+};
+
 export const backupAutoSyncService = {
   subscribeSettings: (listener) => {
     settingsListeners.add(listener);
@@ -810,9 +906,13 @@ export const backupAutoSyncService = {
     return nextSettings;
   },
 
-  scanAndEnqueue: async ({ deviceId, childId, settings } = {}) => {
+  scanAndEnqueue: async ({ deviceId, childId, settings, forceVerifyCompleted = false } = {}) => {
     const resolvedSettings = mergeSettings(settings || (await backupAutoSyncService.getSettings()));
     const meta = await backupQueueMetaStore.get();
+    const currentBackendUrl = getCurrentBackendBaseUrl();
+    const shouldVerifyCompleted =
+      Boolean(forceVerifyCompleted) ||
+      Boolean(currentBackendUrl && meta?.last_autosync_backend_url !== currentBackendUrl);
 
     if (!resolvedSettings.autoSyncEnabled || meta?.stop_requested) {
       await backupQueueMetaStore.merge({
@@ -860,55 +960,27 @@ export const backupAutoSyncService = {
       return getStopResult();
     }
 
-    await backupQueueStore.init();
-    const allQueued = await backupQueueStore.getAll();
-    const queuedDedupKeys = new Set();
-    const queuedMapById = new Map();
-
-    for (const item of allQueued) {
-      queuedMapById.set(item.id, item);
-      if (item.dedup_key) {
-        queuedDedupKeys.add(item.dedup_key);
-      }
-    }
-
-    const newAssets = [];
-    const migrationPromises = [];
-
-    for (const asset of scanResult.assets) {
-      if (!(await isAutoSyncEnabled(resolvedSettings))) {
-        return getStopResult();
-      }
-
-      const existing = queuedMapById.get(asset.id);
-      if (!queuedDedupKeys.has(asset.dedup_key)) {
-        newAssets.push(asset);
-      } else if (existing) {
-        const updates = {};
-        if (existing.local_uri !== asset.uri) updates.local_uri = asset.uri;
-        if (!existing.duration && asset.duration > 0) updates.duration = asset.duration;
-
-        if (Object.keys(updates).length > 0) {
-          migrationPromises.push(backupQueueStore.update(asset.id, updates));
-        }
-      }
-    }
-
     const typeStats = getAssetTypeStats(scanResult.assets);
-    const queued = await backupService.enqueueAssets(newAssets, {
+    const queuePrep = await prepareScannedAssetsForQueue(scanResult, {
       device_id: deviceId,
       child_id: childId,
+      deviceId,
+      childId,
+      settings: resolvedSettings,
+      requeueCompleted: shouldVerifyCompleted,
     });
 
-    if (migrationPromises.length > 0) {
-      await Promise.all(migrationPromises);
+    if (queuePrep.stopped) {
+      return getStopResult();
     }
 
     await backupQueueMetaStore.merge({
       last_autosync_scan_at: new Date().toISOString(),
       last_autosync_scan_count: scanResult.assets.length,
       last_autosync_discovered_count: scanResult.discoveredCount || scanResult.assets.length,
-      last_autosync_enqueue_count: queued.length,
+      last_autosync_enqueue_count: queuePrep.queued.length,
+      last_autosync_requeue_count: queuePrep.requeuedCount,
+      last_autosync_backend_url: currentBackendUrl || meta?.last_autosync_backend_url || "",
       last_autosync_photo_count: typeStats.photo.count,
       last_autosync_photo_bytes: typeStats.photo.bytes,
       last_autosync_photo_device_count: scanResult.deviceCounts?.photo || typeStats.photo.count,
@@ -922,14 +994,14 @@ export const backupAutoSyncService = {
       last_autosync_skipped_list: scanResult.skipped,
     });
 
-    return { queued, scanned: scanResult.assets.length };
+    return { queued: queuePrep.queued, requeued: queuePrep.requeuedCount, scanned: scanResult.assets.length };
   },
 
-  runOnce: async ({ token, deviceId, childId, settings, onProgress } = {}) => {
+  runOnce: async ({ token, deviceId, childId, settings, onProgress, forceVerifyCompleted = false, forceRun = false } = {}) => {
     const resolvedSettings = mergeSettings(settings || (await backupAutoSyncService.getSettings()));
 
     const meta = await backupQueueMetaStore.get();
-    if (!resolvedSettings.autoSyncEnabled || meta?.stop_requested || !token || !deviceId || meta?.last_autosync_running) {
+    if (!resolvedSettings.autoSyncEnabled || meta?.stop_requested || !token || !deviceId || (meta?.last_autosync_running && !forceRun)) {
       return { skipped: true, skippedReason: !resolvedSettings.autoSyncEnabled || meta?.stop_requested ? STOPPED_REASON : undefined };
     }
 
@@ -964,6 +1036,7 @@ export const backupAutoSyncService = {
         deviceId,
         childId,
         settings: resolvedSettings,
+        forceVerifyCompleted,
       });
 
       if (scanResult.skippedReason === STOPPED_REASON || !(await isAutoSyncEnabled(resolvedSettings))) {
@@ -1018,6 +1091,7 @@ export const backupAutoSyncService = {
         last_autosync_error: "",
         last_autosync_phase: "idle",
         last_autosync_running: false,
+        last_autosync_backend_url: getCurrentBackendBaseUrl() || "",
       });
 
       return {
@@ -1052,9 +1126,13 @@ export const backupAutoSyncService = {
     }
   },
 
-  scanMediaNow: async ({ deviceId, childId, settings } = {}) => {
+  scanMediaNow: async ({ deviceId, childId, settings, forceVerifyCompleted = false } = {}) => {
     const resolvedSettings = mergeSettings(settings || (await backupAutoSyncService.getSettings()));
     const meta = await backupQueueMetaStore.get();
+    const currentBackendUrl = getCurrentBackendBaseUrl();
+    const shouldVerifyCompleted =
+      Boolean(forceVerifyCompleted) ||
+      Boolean(currentBackendUrl && meta?.last_autosync_backend_url !== currentBackendUrl);
 
     if (!resolvedSettings.autoSyncEnabled || meta?.stop_requested) {
       return {
@@ -1106,62 +1184,30 @@ export const backupAutoSyncService = {
         };
       }
 
-      await backupQueueStore.init();
-      const allQueued = await backupQueueStore.getAll();
-      const queuedDedupKeys = new Set();
-      const queuedMapById = new Map();
-
-      for (const item of allQueued) {
-        queuedMapById.set(item.id, item);
-        if (item.dedup_key) {
-          queuedDedupKeys.add(item.dedup_key);
-        }
-      }
-
-      const newAssets = [];
-      const migrationPromises = [];
-
-      for (const asset of scanResult.assets) {
-        if (!(await isAutoSyncEnabled(resolvedSettings))) {
-          return {
-            ...getStopResult(),
-            permissionError: false,
-          };
-        }
-
-        const existing = queuedMapById.get(asset.id);
-        if (!queuedDedupKeys.has(asset.dedup_key)) {
-          newAssets.push(asset);
-        } else {
-          const updates = {};
-          // Handle restored devices where the local URI/Path changed but the file is the same fingerprint
-          if (existing.local_uri !== asset.uri) updates.local_uri = asset.uri;
-          if ((existing.duration === 0 || !existing.duration) && asset.duration > 0) {
-            updates.duration = asset.duration;
-          }
-
-          if (Object.keys(updates).length > 0) {
-            migrationPromises.push(backupQueueStore.update(asset.id, updates));
-          }
-        }
-      }
-
       const typeStats = getAssetTypeStats(scanResult.assets);
-
-      const queued = await backupService.enqueueAssets(newAssets, {
+      const queuePrep = await prepareScannedAssetsForQueue(scanResult, {
         device_id: deviceId,
         child_id: childId,
+        deviceId,
+        childId,
+        settings: resolvedSettings,
+        requeueCompleted: shouldVerifyCompleted,
       });
 
-      if (migrationPromises.length > 0) {
-        await Promise.all(migrationPromises);
+      if (queuePrep.stopped) {
+        return {
+          ...getStopResult(),
+          permissionError: false,
+        };
       }
 
       await backupQueueMetaStore.merge({
         last_autosync_manual_scan_at: new Date().toISOString(),
         last_autosync_scan_count: scanResult.assets.length,
         last_autosync_discovered_count: scanResult.discoveredCount || scanResult.assets.length,
-        last_autosync_enqueue_count: queued.length,
+        last_autosync_enqueue_count: queuePrep.queued.length,
+        last_autosync_requeue_count: queuePrep.requeuedCount,
+        last_autosync_backend_url: currentBackendUrl || meta?.last_autosync_backend_url || "",
         last_autosync_photo_count: typeStats.photo.count,
         last_autosync_photo_bytes: typeStats.photo.bytes,
         last_autosync_photo_device_count: scanResult.deviceCounts?.photo || typeStats.photo.count,
@@ -1176,7 +1222,8 @@ export const backupAutoSyncService = {
       });
 
       return {
-        queued,
+        queued: queuePrep.queued,
+        requeued: queuePrep.requeuedCount,
         scanned: scanResult.assets.length,
         discovered: scanResult.discoveredCount || scanResult.assets.length,
         permissionError: false,

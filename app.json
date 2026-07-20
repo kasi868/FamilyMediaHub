@@ -14,7 +14,7 @@
     },
     "ios": {
       "supportsTablet": true,
-      "buildNumber": "15",
+      "buildNumber": "18",
       "bundleIdentifier": "com.pratap2.familymediahub",
       "infoPlist": {
         "NSPhotoLibraryUsageDescription": "Family Media Hub scans your photos and videos for LAN backup.",
@@ -45,7 +45,9 @@
         "android.permission.READ_MEDIA_VIDEO",
         "android.permission.READ_MEDIA_AUDIO",
         "android.permission.RECORD_AUDIO",
-        "android.permission.MODIFY_AUDIO_SETTINGS"
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE"
       ],
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
@@ -72,9 +74,9 @@
     ],
     "extra": {
       "eas": {
-        "projectId": "0838b7cd-a343-42f3-acf7-0b21dfb7f4ec"
+        "projectId": "c48c8d56-72f5-49dd-a51d-000049665f3b"
       }
     },
-    "owner": "kasiv"
+    "owner": "pratap2"
   }
 }

@@ -533,10 +533,54 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
     await backupBackgroundTask.register({
       intervalMinutes: nextSettings.intervalMinutes,
     }).catch(() => {});
-    backupAutoSyncService.runOnce(context).catch((error) => {
+    backupAutoSyncService.runOnce({ ...context, forceRun: true }).catch((error) => {
       dispatch({ type: "SCAN_PROGRESS", message: `Error: ${error?.message || "Unable to start backup."}` });
     });
   }, [getBackupContext]);
+
+  const rescanAllNow = useCallback(async () => {
+    if (!settings || !isBackupActive || state.isScanning) {
+      return;
+    }
+
+    dispatch({ type: "SCAN_START", message: "Rescanning all selected media..." });
+    const context = await getBackupContext(settings);
+    if (!context) {
+      dispatch({ type: "SCAN_END", message: "Unable to start rescan." });
+      return;
+    }
+
+    await backupAutoSyncService.stopActiveRun({ phase: "rescanning" }).catch(() => {});
+    await backupBackgroundTask.saveContext(context).catch(() => {});
+    await backupBackgroundTask.register({
+      intervalMinutes: settings.intervalMinutes,
+    }).catch(() => {});
+
+    try {
+      const result = await backupAutoSyncService.runOnce({
+        ...context,
+        forceVerifyCompleted: true,
+        forceRun: true,
+        onProgress: (progress) => {
+          dispatch({
+            type: "SCAN_PROGRESS",
+            message: progress?.item?.file_name
+              ? `Uploading ${progress.item.file_name}`
+              : "Verifying scanned media...",
+          });
+        },
+      });
+      const requeued = Number(result?.requeued || 0);
+      const queued = Number(result?.queued?.length || 0);
+      const completed = Number(result?.completed?.length || 0);
+      dispatch({
+        type: "SCAN_END",
+        message: `Rescan done. ${requeued + queued} checked, ${completed} uploaded or confirmed.`,
+      });
+    } catch (error) {
+      dispatch({ type: "SCAN_END", message: `Error: ${error?.message || "Unable to rescan."}` });
+    }
+  }, [getBackupContext, isBackupActive, settings, state.isScanning]);
 
   const showSkippedList = () => {
     const list = snapshot.meta?.last_autosync_skipped_list;
@@ -678,6 +722,23 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
             <Text style={styles.autoBadgeText}>{isBackupActive ? "On" : "Off"}</Text>
           </View>
         </View>
+
+        {isBackupActive && (
+          <TouchableOpacity
+            style={[styles.rescanButton, state.isScanning && styles.rescanButtonDisabled]}
+            onPress={rescanAllNow}
+            disabled={state.isScanning}
+          >
+            {state.isScanning ? (
+              <ActivityIndicator size="small" color="#5B3FFF" />
+            ) : (
+              <Ionicons name="scan-circle-outline" size={18} color="#5B3FFF" />
+            )}
+            <Text style={styles.rescanButtonText}>
+              {state.isScanning ? "Rescanning" : "Rescan all"}
+            </Text>
+          </TouchableOpacity>
+        )}
 
         {Number(snapshot.meta?.last_autosync_skipped_count || 0) > 0 && (
           <TouchableOpacity style={styles.skippedRow} onPress={showSkippedList}>
@@ -1016,6 +1077,28 @@ const styles = StyleSheet.create({
     gap: spacing.xs,
   },
   autoBadgeText: {
+    color: "#5B3FFF",
+    fontSize: typography.caption,
+    fontWeight: "900",
+  },
+  rescanButton: {
+    marginHorizontal: layout.screenPadding,
+    marginTop: -spacing.md,
+    marginBottom: spacing.xl,
+    minHeight: moderateScale(44),
+    borderRadius: borderRadius.md,
+    backgroundColor: "#FFFFFF",
+    borderWidth: 1,
+    borderColor: "#E9DFFF",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: spacing.sm,
+  },
+  rescanButtonDisabled: {
+    opacity: 0.65,
+  },
+  rescanButtonText: {
     color: "#5B3FFF",
     fontSize: typography.caption,
     fontWeight: "900",

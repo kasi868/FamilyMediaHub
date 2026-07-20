@@ -155,6 +155,9 @@ export async function apiRequest(endpoint, options = {}) {
     return payload;
   };
 
+  const isNetworkConnectivityError = (error) =>
+    error?.message === "Network request failed" || error instanceof TypeError;
+
   try {
     return await executeRequest(apiBaseUrl);
   } catch (error) {
@@ -180,12 +183,10 @@ export async function apiRequest(endpoint, options = {}) {
       throw error;
     }
 
-    if (error?.message === "Network request failed" || error instanceof TypeError) {
-      if (String(requestOptions.method || "GET").toUpperCase() === "GET") {
-        const discovery = await discoverBackend({ force: true, keepExistingOnFailure: false }).catch(() => null);
-        if (discovery?.baseUrl && discovery.baseUrl !== apiBaseUrl) {
-          return executeRequest(discovery.baseUrl);
-        }
+    if (isNetworkConnectivityError(error)) {
+      const discovery = await discoverBackend({ force: true, keepExistingOnFailure: false }).catch(() => null);
+      if (discovery?.baseUrl && discovery.baseUrl !== apiBaseUrl) {
+        return executeRequest(discovery.baseUrl);
       }
 
       throw new Error(
