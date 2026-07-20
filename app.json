@@ -1,7 +1,7 @@
 {
   "expo": {
     "name": "Family Media Hub",
-    "slug": "family-media-hub",
+    "slug": "pratap",
     "version": "1.0.0",
     "orientation": "default",
     "icon": "./assets/icon.png",
@@ -45,7 +45,9 @@
         "android.permission.READ_MEDIA_VIDEO",
         "android.permission.READ_MEDIA_AUDIO",
         "android.permission.RECORD_AUDIO",
-        "android.permission.MODIFY_AUDIO_SETTINGS"
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.READ_EXTERNAL_STORAGE",
+        "android.permission.WRITE_EXTERNAL_STORAGE"
       ],
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
@@ -72,9 +74,9 @@
     ],
     "extra": {
       "eas": {
-        "projectId": "0838b7cd-a343-42f3-acf7-0b21dfb7f4ec"
+        "projectId": "4c075c6a-0f45-4884-9a7f-a80f1f2f3d15"
       }
     },
-    "owner": "kasiv"
+    "owner": "pratap16s-team"
   }
 }

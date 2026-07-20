@@ -6,6 +6,7 @@ import {
   KeyboardAvoidingView,
   Modal,
   Platform,
+  ScrollView,
   StyleSheet,
   Text,
   TouchableOpacity,
@@ -582,10 +583,17 @@ export default function ProfileScreen({ navigation }) {
             behavior={Platform.OS === "ios" ? "padding" : "height"}
             style={styles.modalKeyboardWrap}
           >
-            <FlowCard style={styles.modalCard}>
-              <View style={styles.modalIllustrationWrap}>
-                <FamilyHeroIllustration locked />
-              </View>
+            <ScrollView
+              style={styles.modalScroll}
+              contentContainerStyle={styles.modalScrollContent}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+              bounces={false}
+            >
+              <FlowCard style={styles.modalCard}>
+                <View style={styles.modalIllustrationWrap}>
+                  <FamilyHeroIllustration locked compact />
+                </View>
               <Text style={styles.modalTitle}>
                 {selectedActionMode === "add-user" ? "Verify Admin Password" : "Enter Password"}
               </Text>
@@ -623,17 +631,18 @@ export default function ProfileScreen({ navigation }) {
               >
                 <Text style={styles.modalLink}>Forgot Password?</Text>
               </TouchableOpacity>
-              <SecondaryAction
-                label="Cancel"
-                onPress={() => {
-                  setSelectedGuestProfile(null);
-                  setSelectedActionMode("open-profile");
-                  setGuestPassword("");
-                  setGuestPasswordVisible(false);
-                  setGuestPasswordError("");
-                }}
-              />
-            </FlowCard>
+                <SecondaryAction
+                  label="Cancel"
+                  onPress={() => {
+                    setSelectedGuestProfile(null);
+                    setSelectedActionMode("open-profile");
+                    setGuestPassword("");
+                    setGuestPasswordVisible(false);
+                    setGuestPasswordError("");
+                  }}
+                />
+              </FlowCard>
+            </ScrollView>
           </KeyboardAvoidingView>
         </View>
       </Modal>
@@ -644,10 +653,17 @@ export default function ProfileScreen({ navigation }) {
             behavior={Platform.OS === "ios" ? "padding" : "height"}
             style={styles.modalKeyboardWrap}
           >
-            <FlowCard style={styles.modalCard}>
-              <View style={styles.modalIllustrationWrap}>
-                <FamilyHeroIllustration locked />
-              </View>
+            <ScrollView
+              style={styles.modalScroll}
+              contentContainerStyle={styles.modalScrollContent}
+              keyboardShouldPersistTaps="handled"
+              showsVerticalScrollIndicator={false}
+              bounces={false}
+            >
+              <FlowCard style={styles.modalCard}>
+                <View style={styles.modalIllustrationWrap}>
+                  <FamilyHeroIllustration locked compact />
+                </View>
               <Text style={styles.modalTitle}>Verify Admin Password</Text>
               <Text style={styles.modalSubtitle}>
                 For security reasons, please enter your admin password to add a new user.
@@ -674,16 +690,17 @@ export default function ProfileScreen({ navigation }) {
                 loading={isVerifyingPassword}
                 icon="checkmark"
               />
-              <SecondaryAction
-                label="Cancel"
-                onPress={() => {
-                  setShowAdminPasswordModal(false);
-                  setAdminPassword("");
-                  setAdminPasswordVisible(false);
-                  setAdminPasswordError("");
-                }}
-              />
-            </FlowCard>
+                <SecondaryAction
+                  label="Cancel"
+                  onPress={() => {
+                    setShowAdminPasswordModal(false);
+                    setAdminPassword("");
+                    setAdminPasswordVisible(false);
+                    setAdminPasswordError("");
+                  }}
+                />
+              </FlowCard>
+            </ScrollView>
           </KeyboardAvoidingView>
         </View>
       </Modal>
@@ -899,13 +916,21 @@ const styles = StyleSheet.create({
   modalOverlay: {
     flex: 1,
     backgroundColor: "rgba(32, 21, 88, 0.34)",
-    justifyContent: "center",
-    padding: 24,
+    paddingHorizontal: 24,
   },
   modalKeyboardWrap: {
+    flex: 1,
     width: "100%",
+  },
+  modalScroll: {
+    flex: 1,
+    width: "100%",
+  },
+  modalScrollContent: {
+    flexGrow: 1,
     alignItems: "center",
     justifyContent: "center",
+    paddingVertical: 16,
   },
   modalCard: {
     width: "100%",
