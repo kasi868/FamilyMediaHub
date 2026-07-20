@@ -196,9 +196,9 @@ export function SectionTitle({ title, subtitle, centered = false, titleStyle, su
   );
 }
 
-export function FamilyHeroIllustration({ locked = false }) {
+export function FamilyHeroIllustration({ locked = false, compact = false }) {
   return (
-    <View style={styles.heroIllustration}>
+    <View style={[styles.heroIllustration, compact ? styles.heroIllustrationCompact : null]}>
       <Image source={iconBg} style={styles.heroImage} resizeMode="contain" />
       {locked ? (
         <View style={styles.heroLockBadge}>
@@ -460,6 +460,10 @@ const styles = StyleSheet.create({
     height: responsiveHeight(326),
     alignItems: "center",
     justifyContent: "center",
+  },
+  heroIllustrationCompact: {
+    width: responsiveWidth(118),
+    height: responsiveHeight(158),
   },
   heroImage: {
     width: "100%",
