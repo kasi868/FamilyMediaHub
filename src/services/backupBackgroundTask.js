@@ -2,7 +2,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { backupAutoSyncService } from "./backupAutoSyncService";
 
 const TASK_NAME = "family-media-hub-auto-backup";
-const CONTEXT_KEY = "@family-media-hub/backup-autosync-context";
+export const BACKUP_CONTEXT_KEY = "@family-media-hub/backup-autosync-context";
 
 let taskDefined = false;
 
@@ -10,7 +10,7 @@ const optionalRequire = (moduleName) => {
   try {
     const runtimeRequire = eval("require");
     return runtimeRequire(moduleName);
-  } catch (error) {
+  } catch (_error) {
     return null;
   }
 };
@@ -28,18 +28,22 @@ const defineTask = () => {
 
   TaskManager.defineTask(TASK_NAME, async () => {
     const BackgroundFetch = getBackgroundFetch();
-    const contextRaw = await AsyncStorage.getItem(CONTEXT_KEY);
+    const BackgroundTask = getBackgroundTask();
+    const contextRaw = await AsyncStorage.getItem(BACKUP_CONTEXT_KEY);
     const context = contextRaw ? JSON.parse(contextRaw) : {};
 
     if (!context.token || !context.deviceId) {
-      return BackgroundFetch?.BackgroundFetchResult?.NoData || "no-data";
+      return BackgroundTask?.BackgroundTaskResult?.Success || BackgroundFetch?.BackgroundFetchResult?.NoData || "no-data";
     }
 
     try {
-      await backupAutoSyncService.runOnce(context);
-      return BackgroundFetch?.BackgroundFetchResult?.NewData || "new-data";
-    } catch (error) {
-      return BackgroundFetch?.BackgroundFetchResult?.Failed || "failed";
+      await backupAutoSyncService.runOnce({
+        ...context,
+        forceRun: true,
+      });
+      return BackgroundTask?.BackgroundTaskResult?.Success || BackgroundFetch?.BackgroundFetchResult?.NewData || "new-data";
+    } catch (_error) {
+      return BackgroundTask?.BackgroundTaskResult?.Failed || BackgroundFetch?.BackgroundFetchResult?.Failed || "failed";
     }
   });
 
@@ -50,11 +54,11 @@ const defineTask = () => {
 export const backupBackgroundTask = {
   saveContext: async (context) => {
     if (!context?.token || !context?.deviceId) {
-      await AsyncStorage.removeItem(CONTEXT_KEY);
+      await AsyncStorage.removeItem(BACKUP_CONTEXT_KEY);
       return;
     }
 
-    await AsyncStorage.setItem(CONTEXT_KEY, JSON.stringify(context));
+    await AsyncStorage.setItem(BACKUP_CONTEXT_KEY, JSON.stringify(context));
   },
 
   register: async ({ intervalMinutes } = {}) => {
@@ -66,6 +70,13 @@ export const backupBackgroundTask = {
     const BackgroundTask = getBackgroundTask();
     const minimumInterval = Math.max(15, Number(intervalMinutes || 30)) * 60;
 
+    if (BackgroundTask?.registerTaskAsync) {
+      await BackgroundTask.registerTaskAsync(TASK_NAME, {
+        minimumInterval: minimumInterval / 60,
+      });
+      return { registered: true, driver: "expo-background-task" };
+    }
+
     if (BackgroundFetch?.registerTaskAsync) {
       await BackgroundFetch.registerTaskAsync(TASK_NAME, {
         minimumInterval,
@@ -73,13 +84,6 @@ export const backupBackgroundTask = {
         startOnBoot: true,
       });
       return { registered: true, driver: "expo-background-fetch" };
-    }
-
-    if (BackgroundTask?.registerTaskAsync) {
-      await BackgroundTask.registerTaskAsync(TASK_NAME, {
-        minimumInterval,
-      });
-      return { registered: true, driver: "expo-background-task" };
     }
 
     return { registered: false, reason: "no supported background scheduler is installed" };

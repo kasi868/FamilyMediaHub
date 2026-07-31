@@ -2,14 +2,6 @@ import UploadPersistenceStore from "../persistence/UploadPersistenceStore";
 
 const now = () => Date.now();
 
-function stableStringify(value) {
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
-}
-
 export function createQueueItem({
   dedupeKey,
   uploadId,

@@ -43,6 +43,8 @@ const MENU_SECTIONS = [
   },
 ];
 
+const DRAWER_CLOSE_DURATION_MS = 170;
+
 const getProfileRelation = (user, selectedChild) =>
   user?.relationship ||
   user?.child?.relationship ||
@@ -63,6 +65,7 @@ function MenuDrawer({ visible, onClose }) {
   // Modal state management for exit animations
   const [modalVisible, setModalVisible] = useState(visible);
   const animValue = useRef(new Animated.Value(0)).current;
+  const pendingNavigationRef = useRef(null);
 
   const DRAWER_WIDTH = useMemo(() => Math.min(windowWidth * 0.82, 320), [windowWidth]);
 
@@ -70,29 +73,6 @@ function MenuDrawer({ visible, onClose }) {
   useEffect(() => {
     return () => animValue.stopAnimation();
   }, [animValue]);
-
-  // Synchronize internal visibility with animation
-  useEffect(() => {
-    if (visible) {
-      setModalVisible(true);
-      Animated.spring(animValue, {
-        toValue: 1,
-        damping: 22,
-        stiffness: 170,
-        mass: 0.9,
-        useNativeDriver: true,
-      }).start();
-    } else {
-      Animated.spring(animValue, {
-        toValue: 0,
-        damping: 26,
-        stiffness: 200,
-        useNativeDriver: true,
-      }).start(({ finished }) => {
-        if (finished) setModalVisible(false);
-      });
-    }
-  }, [animValue, visible]);
 
   const profileSubtitle = useMemo(() => {
     if (isParentAdmin(currentUser)) {
@@ -106,10 +86,8 @@ function MenuDrawer({ visible, onClose }) {
     return "Member";
   }, [currentUser, selectedChild]);
 
-  const handleRoutePress = useCallback(
+  const navigateToRoute = useCallback(
     (route, params) => {
-      onClose();
-
       if (!route) {
         return;
       }
@@ -127,9 +105,66 @@ function MenuDrawer({ visible, onClose }) {
         return;
       }
 
+      if (route === "Profile") {
+        if (typeof navigation.jumpTo === "function") {
+          navigation.jumpTo("Profile");
+          return;
+        }
+
+        navigation.navigate("MainTabs", {
+          screen: "Profile",
+        });
+        return;
+      }
+
       navigation.navigate(route, params);
     },
-    [navigation, onClose]
+    [navigation]
+  );
+
+  // Synchronize internal visibility with animation
+  useEffect(() => {
+    if (visible) {
+      setModalVisible(true);
+      Animated.spring(animValue, {
+        toValue: 1,
+        damping: 22,
+        stiffness: 170,
+        mass: 0.9,
+        useNativeDriver: true,
+      }).start();
+    } else {
+      Animated.timing(animValue, {
+        toValue: 0,
+        duration: DRAWER_CLOSE_DURATION_MS,
+        useNativeDriver: true,
+      }).start(({ finished }) => {
+        if (!finished) {
+          return;
+        }
+
+        setModalVisible(false);
+        const pendingNavigation = pendingNavigationRef.current;
+        pendingNavigationRef.current = null;
+
+        if (pendingNavigation) {
+          requestAnimationFrame(pendingNavigation);
+        }
+      });
+    }
+  }, [animValue, navigateToRoute, visible]);
+
+  const handleRoutePress = useCallback(
+    (route, params) => {
+      if (!route) {
+        onClose();
+        return;
+      }
+
+      pendingNavigationRef.current = () => navigateToRoute(route, params);
+      onClose();
+    },
+    [navigateToRoute, onClose]
   );
 
   const handleProfilePress = useCallback(

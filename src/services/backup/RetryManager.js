@@ -24,6 +24,22 @@ export class RetryManager {
   }
 
   async recordFailure(item, error) {
+    if (error?.code === "UNREADABLE_BACKUP_FILE" || error?.name === "UnreadableBackupFileError") {
+      logger.warn("Upload skipped because the local media file is unreadable", {
+        id: item?.id,
+        reason: error?.message,
+      });
+
+      return backupQueueStore.update(item.id, {
+        attempts: Number(item?.attempts || 0) + 1,
+        max_attempts: Number(item?.max_attempts || this.maxAttempts),
+        next_retry_at: null,
+        status: BACKUP_QUEUE_STATUS.FAILED,
+        error: error?.message || "Local media file is not readable",
+        last_error_code: error?.code || error?.name || "UNREADABLE_BACKUP_FILE",
+      });
+    }
+
     const attempts = Number(item?.attempts || 0) + 1;
     const maxAttempts = Number(item?.max_attempts || this.maxAttempts);
     const exhausted = attempts >= maxAttempts;

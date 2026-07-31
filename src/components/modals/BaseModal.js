@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef } from "react";
+import React, { useCallback, useEffect, useMemo, useRef } from "react";
 import {
   Animated,
   Modal,
@@ -19,7 +19,9 @@ export default function BaseModal({
 }) {
   const progress = useRef(new Animated.Value(0)).current;
   const dragY = useRef(new Animated.Value(0)).current;
-  const handleClose = typeof onClose === "function" ? onClose : () => {};
+  const handleClose = useCallback(() => {
+    onClose?.();
+  }, [onClose]);
 
   useEffect(() => {
     Animated.spring(progress, {

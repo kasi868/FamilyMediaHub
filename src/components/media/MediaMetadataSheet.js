@@ -29,6 +29,15 @@ const formatDate = (value) => {
 
 const resolveFirst = (...values) => values.find((v) => v !== undefined && v !== null && v !== "");
 
+const flattenMetadata = (meta = {}) => ({
+  ...(meta?.file_metadata || {}),
+  ...(meta?.fileMetadata || {}),
+  ...(meta?.backup_metadata || {}),
+  ...(meta?.backupMetadata || {}),
+  ...(meta?.metadata || {}),
+  ...meta,
+});
+
 const getDimensionText = (meta) => {
   const w = resolveFirst(meta?.width, meta?.pixel_width, meta?.image_width, meta?.video_width, meta?.dimensions?.width);
   const h = resolveFirst(meta?.height, meta?.pixel_height, meta?.image_height, meta?.video_height, meta?.dimensions?.height);
@@ -57,30 +66,49 @@ const getDurationText = (meta) => {
 };
 
 const buildFields = (meta) => {
-  const size = resolveFirst(meta?.size_bytes, meta?.sizeBytes, meta?.file_size, meta?.fileSize, meta?.bytes);
-  const resolution = getResolutionText(meta);
-  const dimensions = getDimensionText(meta);
+  const flatMeta = flattenMetadata(meta);
+  const size = resolveFirst(flatMeta?.size_bytes, flatMeta?.sizeBytes, flatMeta?.file_size, flatMeta?.fileSize, flatMeta?.bytes);
+  const resolution = getResolutionText(flatMeta);
+  const dimensions = getDimensionText(flatMeta);
 
   // Backup fields sometimes appear at different nesting levels.
-  const backupDate = resolveFirst(meta?.backup_date, meta?.backupDate, meta?.backup?.created_at, meta?.backup?.date);
-  const location = resolveFirst(meta?.location, meta?.gps_location, meta?.geo_location, meta?.lat, meta?.lng);
-  const album = resolveFirst(meta?.album, meta?.album_name, meta?.collection, meta?.album?.name);
+  const backupDate = resolveFirst(flatMeta?.backup_date, flatMeta?.backupDate, flatMeta?.backup?.created_at, flatMeta?.backup?.date);
+  const location = resolveFirst(flatMeta?.location, flatMeta?.gps_location, flatMeta?.geo_location, flatMeta?.lat, flatMeta?.lng);
+  const album = resolveFirst(flatMeta?.album, flatMeta?.album_name, flatMeta?.collection, flatMeta?.album?.name);
+  const childName = resolveFirst(
+    flatMeta?.child_name,
+    flatMeta?.childName,
+    flatMeta?.child?.name,
+    flatMeta?.child?.full_name,
+    flatMeta?.child?.username
+  );
+  const childId = resolveFirst(
+    flatMeta?.child_id,
+    flatMeta?.childId,
+    flatMeta?.child_profile_id,
+    flatMeta?.childProfileId,
+    flatMeta?.child?.id
+  );
 
   return [
-    { label: "File Name", value: resolveFirst(meta?.original_file_name, meta?.stored_file_name, meta?.file_name, meta?.name) },
+    { label: "Child", value: childName },
+    { label: "Child ID", value: childId },
+    { label: "Media ID", value: resolveFirst(flatMeta?.id, flatMeta?.media_id, flatMeta?.mediaId, flatMeta?.asset_id, flatMeta?.assetId) },
+    { label: "File Name", value: resolveFirst(flatMeta?.original_file_name, flatMeta?.stored_file_name, flatMeta?.file_name, flatMeta?.name) },
+    { label: "Type", value: resolveFirst(flatMeta?.type, flatMeta?.category, flatMeta?.content_type, flatMeta?.mime_type, flatMeta?.mimeType) },
     { label: "Size", value: formatBytes(size) },
     { label: "Resolution", value: resolution },
     { label: "Dimensions", value: dimensions },
-    { label: "Created Date", value: formatDate(meta?.created_at ?? meta?.createdAt) },
-    { label: "Modified Date", value: formatDate(meta?.modified_at ?? meta?.modifiedAt) },
-    { label: "Uploaded Date", value: formatDate(meta?.uploaded_at ?? meta?.uploadedAt) },
+    { label: "Created Date", value: formatDate(flatMeta?.created_at ?? flatMeta?.createdAt) },
+    { label: "Modified Date", value: formatDate(flatMeta?.modified_at ?? flatMeta?.modifiedAt) },
+    { label: "Uploaded Date", value: formatDate(flatMeta?.uploaded_at ?? flatMeta?.uploadedAt) },
     { label: "Backup Date", value: formatDate(backupDate) },
     { label: "Location", value: location ? String(location) : "" },
     { label: "Album", value: album ? String(album) : "" },
-    { label: "Duration", value: getDurationText(meta) },
-    { label: "Device", value: resolveFirst(meta?.device, meta?.device_name, meta?.deviceModel, meta?.source_device) },
-    { label: "Storage Path", value: resolveFirst(meta?.storage_path, meta?.storagePath, meta?.file_path, meta?.filePath) },
-    { label: "Owner", value: resolveFirst(meta?.owner, meta?.owner_name, meta?.user, meta?.user_name) },
+    { label: "Duration", value: getDurationText(flatMeta) },
+    { label: "Device", value: resolveFirst(flatMeta?.device, flatMeta?.device_name, flatMeta?.deviceModel, flatMeta?.source_device) },
+    { label: "Storage Path", value: resolveFirst(flatMeta?.storage_path, flatMeta?.storagePath, flatMeta?.file_path, flatMeta?.filePath, flatMeta?.path) },
+    { label: "Owner", value: resolveFirst(flatMeta?.owner, flatMeta?.owner_name, flatMeta?.user, flatMeta?.user_name) },
   ].filter((f) => f.value !== "" && f.value !== undefined && f.value !== null);
 };
 

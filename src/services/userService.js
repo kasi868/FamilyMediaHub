@@ -31,6 +31,13 @@ export const userService = {
       body: payload,
     }),
 
+  ensureBackupDevice: (payload, token) =>
+    apiRequest(ENDPOINTS.backup.device, {
+      method: "POST",
+      token,
+      body: payload,
+    }),
+
   assignChildToDevice: (deviceId, childId, token) =>
     apiRequest(ENDPOINTS.users.assignChildToDevice(deviceId, childId), {
       method: "POST",

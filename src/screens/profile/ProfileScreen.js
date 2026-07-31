@@ -9,7 +9,6 @@ import {
   Alert,
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import ThemedAvatar from "../../components/common/ThemedAvatar";
 import AppHeader from "../../components/navigation/AppHeader";
 import { useProfile } from "../../context/ProfileContext";
 import { useTheme } from "../../context/ThemeContext";
@@ -25,12 +24,10 @@ const getMediaChildId = (item) =>
 
 export default function ProfileScreen({ navigation, onOpenMenu }) {
   const {
-    profile,
     viewerProfile,
     mediaItems,
     children,
     logout,
-    selectedChild,
     selectedChildId,
     isChildAccount,
   } = useProfile();

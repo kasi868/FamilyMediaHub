@@ -21,6 +21,11 @@ const getExtension = (value = "") => {
   return match?.[1]?.toLowerCase() || "";
 };
 
+const isAbortError = (error) =>
+  error?.name === "AbortError" ||
+  String(error?.message || "").toLowerCase() === "aborted" ||
+  String(error?.message || "").toLowerCase().includes("abort");
+
 const getUploadContext = (item, uploadId, extra = {}) => ({
   uploadId,
   queueId: item?.id || null,
@@ -103,6 +108,10 @@ export class ChunkUploader {
           statusCode: 200,
         });
       } catch (error) {
+        if (isAbortError(error) || signal?.aborted) {
+          throw error;
+        }
+
         logger.backupError("BACKUP_CHUNK_UPLOAD_FAILED", {
           ...backupLogContext,
           responseBody: error?.data || error?.message,

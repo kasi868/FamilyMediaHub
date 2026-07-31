@@ -21,10 +21,12 @@ import { backupAutoSyncService, getEnabledBackupMediaTypes } from "../../service
 import { backupBackgroundTask } from "../../services/backupBackgroundTask";
 import { backupFileScanService } from "../../services/backupFileScanService";
 import { backupService } from "../../services/backupService";
+import { backupStatusNotifier } from "../../services/backupStatusNotifier";
 import {
   ensureRegisteredDevice,
   getLoggedInChildId,
   getRegisteredDeviceId,
+  isChildAccount,
 } from "../../utils/deviceRegistration";
 import { borderRadius, layout, spacing, typography } from "../../theme/designSystem";
 import { moderateScale } from "../../theme/responsive";
@@ -111,9 +113,37 @@ const dedupeBackupItems = (items = []) => {
 const initialState = {
   settings: null,
   snapshot: { items: [], meta: {}, storageType: "pending" },
-  isScanning: false,
+  resolvedDeviceId: null,
   isTogglingSync: false,
   scanMessage: "",
+};
+
+const LIVE_SCAN_COUNT_FIELDS = [
+  "last_autosync_scan_count",
+  "last_autosync_discovered_count",
+  "last_autosync_photo_count",
+  "last_autosync_video_count",
+  "last_autosync_file_count",
+];
+
+const mergeLiveScanSnapshot = (currentSnapshot = {}, nextSnapshot = {}) => {
+  const currentMeta = currentSnapshot.meta || {};
+  const nextMeta = nextSnapshot.meta || {};
+  const isCurrentScanRunning =
+    currentMeta.last_autosync_running && currentMeta.last_autosync_phase === "scanning";
+  const isNextScanRunning =
+    nextMeta.last_autosync_running && nextMeta.last_autosync_phase === "scanning";
+
+  if (!isCurrentScanRunning || !isNextScanRunning) {
+    return nextSnapshot;
+  }
+
+  const meta = { ...nextMeta };
+  LIVE_SCAN_COUNT_FIELDS.forEach((field) => {
+    meta[field] = Math.max(Number(currentMeta[field] || 0), Number(nextMeta[field] || 0));
+  });
+
+  return { ...nextSnapshot, meta };
 };
 
 function backupSettingsReducer(state, action) {
@@ -122,16 +152,26 @@ function backupSettingsReducer(state, action) {
       return {
         ...state,
         settings: action.settings,
-        snapshot: action.snapshot,
+        snapshot: mergeLiveScanSnapshot(state.snapshot, action.snapshot),
       };
     case "UPDATE_SETTINGS":
       return { ...state, settings: action.settings };
-    case "SCAN_START":
-      return { ...state, isScanning: true, scanMessage: action.message || "Preparing sync..." };
+    case "SET_DEVICE_ID":
+      return { ...state, resolvedDeviceId: action.deviceId || null };
     case "SCAN_PROGRESS":
-      return { ...state, scanMessage: action.message };
-    case "SCAN_END":
-      return { ...state, isScanning: false, scanMessage: action.message };
+      return {
+        ...state,
+        scanMessage: action.message,
+        snapshot: action.meta
+          ? {
+              ...state.snapshot,
+              meta: {
+                ...state.snapshot.meta,
+                ...action.meta,
+              },
+            }
+          : state.snapshot,
+      };
     case "TOGGLE_SYNC_START":
       return { ...state, isTogglingSync: true, scanMessage: "" };
     case "TOGGLE_SYNC_END":
@@ -157,12 +197,15 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
   const hasSelectedBackupType = mediaTypes.some((type) => BACKUP_TYPES.includes(type));
   const isBackupActive = hasSelectedBackupType && Boolean(settings?.autoSyncEnabled);
 
-  const deviceId = getRegisteredDeviceId(currentUser, parentDevices);
+  const deviceId = state.resolvedDeviceId || getRegisteredDeviceId(currentUser, parentDevices);
 
   const childId = getLoggedInChildId(currentUser);
 
   const backupStats = useMemo(() => {
     const items = dedupeBackupItems(snapshot.items || []);
+    const isLiveScanning = Boolean(
+      snapshot.meta?.last_autosync_running && snapshot.meta?.last_autosync_phase === "scanning"
+    );
     const scannedStats = {
       photo: {
         count: Number(snapshot.meta?.last_autosync_photo_count || 0),
@@ -224,12 +267,16 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
       }
     }
 
-    const photoUploadedCount = uploadedStats.photo.count;
-    const videoUploadedCount = uploadedStats.video.count;
-    const fileUploadedCount = uploadedStats.file.count;
-    const photoTotalCount = queuedStats.photo.count || scannedStats.photo.count;
-    const videoTotalCount = queuedStats.video.count || scannedStats.video.count;
-    const fileTotalCount = queuedStats.file.count || scannedStats.file.count;
+    const photoUploadedCount = isLiveScanning ? 0 : uploadedStats.photo.count;
+    const videoUploadedCount = isLiveScanning ? 0 : uploadedStats.video.count;
+    const fileUploadedCount = isLiveScanning ? 0 : uploadedStats.file.count;
+    const getTotalCount = (kind) =>
+      isLiveScanning && scannedStats[kind].count > 0
+        ? scannedStats[kind].count
+        : queuedStats[kind].count || scannedStats[kind].count;
+    const photoTotalCount = getTotalCount("photo");
+    const videoTotalCount = getTotalCount("video");
+    const fileTotalCount = getTotalCount("file");
 
     return {
       photo: {
@@ -288,7 +335,7 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
       loadState().catch(console.error);
       intervalId = setInterval(() => {
         loadState().catch(console.error);
-      }, 5000);
+      }, 1000);
     });
 
     return () => {
@@ -318,9 +365,16 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
       }).catch(() => null));
 
     if (!resolvedDeviceId) {
-      dispatch({ type: "SCAN_PROGRESS", message: "Unable to register this device for backup." });
+      dispatch({
+        type: "SCAN_PROGRESS",
+        message: isChildAccount(currentUser)
+          ? "Unable to prepare child backup. Restart the backend and try again."
+          : "Unable to prepare this device for backup.",
+      });
       return null;
     }
+
+    dispatch({ type: "SET_DEVICE_ID", deviceId: resolvedDeviceId });
 
     return {
       token: authToken,
@@ -523,6 +577,52 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
     }
   }, []);
 
+  const dispatchBackupProgress = useCallback((progress = {}) => {
+    const phase = progress.phase || "scanning";
+    const scanned = Math.max(0, Number(progress.scanned || 0));
+    const discovered = Math.max(0, Number(progress.discovered || scanned));
+
+    if (phase === "scanning") {
+      const meta = {
+        last_autosync_phase: "scanning",
+        last_autosync_running: true,
+      };
+
+      if (scanned > 0 || progress.scanStage === "complete") {
+        meta.last_autosync_scan_count = scanned;
+      }
+
+      if (discovered > 0) {
+        meta.last_autosync_discovered_count = discovered;
+      }
+
+      if (progress.typeCounts) {
+        meta.last_autosync_photo_count = Math.max(0, Number(progress.typeCounts.photo || 0));
+        meta.last_autosync_video_count = Math.max(0, Number(progress.typeCounts.video || 0));
+        meta.last_autosync_file_count = Math.max(0, Number(progress.typeCounts.file || 0));
+      }
+
+      dispatch({
+        type: "SCAN_PROGRESS",
+        message: "",
+        meta,
+      });
+      return;
+    }
+
+    dispatch({
+      type: "SCAN_PROGRESS",
+      message: progress?.item?.file_name
+        ? `Uploading ${progress.item.file_name}`
+        : "Uploading scanned media...",
+      meta: {
+        last_autosync_phase: phase,
+        last_autosync_running: true,
+        last_autosync_current_file: progress?.item?.file_name || "",
+      },
+    });
+  }, []);
+
   const startBackupNow = useCallback(async (nextSettings) => {
     const context = await getBackupContext(nextSettings);
     if (!context) {
@@ -533,54 +633,20 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
     await backupBackgroundTask.register({
       intervalMinutes: nextSettings.intervalMinutes,
     }).catch(() => {});
-    backupAutoSyncService.runOnce({ ...context, forceRun: true }).catch((error) => {
+    if (Platform.OS === "android") {
+      await backupStatusNotifier.startAndroidWorker({
+        body: "Backup is starting...",
+      }).catch(() => {});
+    }
+
+    backupAutoSyncService.runOnce({
+      ...context,
+      forceRun: true,
+      onProgress: dispatchBackupProgress,
+    }).catch((error) => {
       dispatch({ type: "SCAN_PROGRESS", message: `Error: ${error?.message || "Unable to start backup."}` });
     });
-  }, [getBackupContext]);
-
-  const rescanAllNow = useCallback(async () => {
-    if (!settings || !isBackupActive || state.isScanning) {
-      return;
-    }
-
-    dispatch({ type: "SCAN_START", message: "Rescanning all selected media..." });
-    const context = await getBackupContext(settings);
-    if (!context) {
-      dispatch({ type: "SCAN_END", message: "Unable to start rescan." });
-      return;
-    }
-
-    await backupAutoSyncService.stopActiveRun({ phase: "rescanning" }).catch(() => {});
-    await backupBackgroundTask.saveContext(context).catch(() => {});
-    await backupBackgroundTask.register({
-      intervalMinutes: settings.intervalMinutes,
-    }).catch(() => {});
-
-    try {
-      const result = await backupAutoSyncService.runOnce({
-        ...context,
-        forceVerifyCompleted: true,
-        forceRun: true,
-        onProgress: (progress) => {
-          dispatch({
-            type: "SCAN_PROGRESS",
-            message: progress?.item?.file_name
-              ? `Uploading ${progress.item.file_name}`
-              : "Verifying scanned media...",
-          });
-        },
-      });
-      const requeued = Number(result?.requeued || 0);
-      const queued = Number(result?.queued?.length || 0);
-      const completed = Number(result?.completed?.length || 0);
-      dispatch({
-        type: "SCAN_END",
-        message: `Rescan done. ${requeued + queued} checked, ${completed} uploaded or confirmed.`,
-      });
-    } catch (error) {
-      dispatch({ type: "SCAN_END", message: `Error: ${error?.message || "Unable to rescan."}` });
-    }
-  }, [getBackupContext, isBackupActive, settings, state.isScanning]);
+  }, [dispatchBackupProgress, getBackupContext]);
 
   const showSkippedList = () => {
     const list = snapshot.meta?.last_autosync_skipped_list;
@@ -616,6 +682,13 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
       : autoSyncRunning && snapshot.meta?.last_autosync_current_file
         ? snapshot.meta.last_autosync_current_file
         : `Last backup: ${formatLastBackup(snapshot.meta?.last_autosync_at)}`;
+  const displayedScanCount =
+    autoSyncRunning && snapshot.meta?.last_autosync_phase === "scanning"
+      ? Math.max(
+          Number(snapshot.meta?.last_autosync_scan_count || 0),
+          Number(snapshot.meta?.last_autosync_discovered_count || 0)
+        )
+      : Number(snapshot.meta?.last_autosync_scan_count || 0);
 
   return (
     <View style={[styles.container, { backgroundColor: "#FFFFFF" }]}>
@@ -662,7 +735,7 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
               />
             </View>
             <Ionicons name="home-outline" size={16} color="#64748B" />
-            <Text style={styles.homeScanText}>{formatCount(snapshot.meta?.last_autosync_scan_count || 0)} scanned</Text>
+            <Text style={styles.homeScanText}>{formatCount(displayedScanCount)} scanned</Text>
           </View>
         </View>
 
@@ -722,23 +795,6 @@ export default function BackupSettingsScreen({ navigation, onOpenMenu }) {
             <Text style={styles.autoBadgeText}>{isBackupActive ? "On" : "Off"}</Text>
           </View>
         </View>
-
-        {isBackupActive && (
-          <TouchableOpacity
-            style={[styles.rescanButton, state.isScanning && styles.rescanButtonDisabled]}
-            onPress={rescanAllNow}
-            disabled={state.isScanning}
-          >
-            {state.isScanning ? (
-              <ActivityIndicator size="small" color="#5B3FFF" />
-            ) : (
-              <Ionicons name="scan-circle-outline" size={18} color="#5B3FFF" />
-            )}
-            <Text style={styles.rescanButtonText}>
-              {state.isScanning ? "Rescanning" : "Rescan all"}
-            </Text>
-          </TouchableOpacity>
-        )}
 
         {Number(snapshot.meta?.last_autosync_skipped_count || 0) > 0 && (
           <TouchableOpacity style={styles.skippedRow} onPress={showSkippedList}>
@@ -1077,28 +1133,6 @@ const styles = StyleSheet.create({
     gap: spacing.xs,
   },
   autoBadgeText: {
-    color: "#5B3FFF",
-    fontSize: typography.caption,
-    fontWeight: "900",
-  },
-  rescanButton: {
-    marginHorizontal: layout.screenPadding,
-    marginTop: -spacing.md,
-    marginBottom: spacing.xl,
-    minHeight: moderateScale(44),
-    borderRadius: borderRadius.md,
-    backgroundColor: "#FFFFFF",
-    borderWidth: 1,
-    borderColor: "#E9DFFF",
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: spacing.sm,
-  },
-  rescanButtonDisabled: {
-    opacity: 0.65,
-  },
-  rescanButtonText: {
     color: "#5B3FFF",
     fontSize: typography.caption,
     fontWeight: "900",

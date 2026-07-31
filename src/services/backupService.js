@@ -1,4 +1,5 @@
 import * as FileSystem from "expo-file-system/legacy";
+import * as MediaLibrary from "expo-media-library";
 import { ENDPOINTS } from "../config/endpoints";
 import { apiRequest } from "./api";
 import { ChunkUploader, DEFAULT_CHUNK_SIZE } from "./backup/ChunkUploader";
@@ -13,6 +14,10 @@ import { getFileExtensionFromUri, normalizeUploadUri } from "../utils/fileUtils"
 const STOPPED_REASON = "auto sync is disabled";
 const ITEM_CANCELED_REASON = "backup item canceled";
 const ITEM_PAUSED_REASON = "backup item paused";
+const UNREADABLE_FILE_REASON =
+  "This media file is not readable by Android anymore. Grant media access again or rescan the backup library.";
+const DEFAULT_BACKUP_UPLOAD_CONCURRENCY = 2;
+const MAX_BACKUP_UPLOAD_CONCURRENCY = 3;
 const logger = createBackupLogger("BackupService");
 const activeUploadControllers = new Map();
 const canceledUploadItemIds = new Set();
@@ -54,6 +59,19 @@ const createQueueStopError = (message, name) => {
   error.name = name;
   return error;
 };
+
+const createUnreadableBackupFileError = (item) => {
+  const error = new Error(UNREADABLE_FILE_REASON);
+  error.name = "UnreadableBackupFileError";
+  error.code = "UNREADABLE_BACKUP_FILE";
+  error.itemId = item?.id || null;
+  return error;
+};
+
+const isAbortError = (error) =>
+  error?.name === "AbortError" ||
+  String(error?.message || "").toLowerCase() === "aborted" ||
+  String(error?.message || "").toLowerCase().includes("abort");
 
 const throwIfQueueItemStopped = async (itemId) => {
   if (!itemId) {
@@ -101,7 +119,7 @@ const createItemUploadSignal = (itemId, parentSignal) => {
 };
 
 const normalizeBackupItem = (item = {}) => {
-  const id = item.id || item.backup_id || item.upload_id || item.file_id || item.uuid;
+  const id = item.id || item.file_id || item.fileId || item.digital_file_id || item.digitalFileId || item.backup_id || item.uuid;
   const fileName =
     item.file_name || item.filename || item.name || item.original_file_name || item.original_name || "Backup file";
   const contentType = item.content_type || item.mime_type || item.mimeType || "application/octet-stream";
@@ -257,6 +275,14 @@ const isBackupReadableCacheUri = (uri) =>
 
 const isLocalFileUri = (uri) => String(uri || "").startsWith("file://");
 
+const getReadableBackupCacheUri = (item, sourceUri) => {
+  const baseDirectory = FileSystem.cacheDirectory || FileSystem.documentDirectory || "file://";
+  const extension = getFileExtensionFromUri(item?.file_name || sourceUri || "", "bin");
+  const safeId = sanitizeFileName(item?.id || Date.now());
+  const safeName = sanitizeFileName(item?.file_name || `backup-file.${extension}`);
+  return `${baseDirectory}backup-readable-${safeId}-${Date.now()}-${safeName}`;
+};
+
 const getLocalFileSize = async (uri) => {
   if (!uri) {
     return 0;
@@ -265,7 +291,7 @@ const getLocalFileSize = async (uri) => {
   try {
     const info = await FileSystem.getInfoAsync(uri, { size: true });
     return Number(info?.size || 0) || null;
-  } catch (error) {
+  } catch (_error) {
     return null;
   }
 };
@@ -278,9 +304,68 @@ const canReadBackupUri = async (uri) => {
   try {
     const info = await FileSystem.getInfoAsync(uri, { size: true });
     return info?.exists !== false;
-  } catch (error) {
+  } catch (_error) {
     return false;
   }
+};
+
+const canReadBackupUriContent = async (uri) => {
+  if (!uri) {
+    return false;
+  }
+
+  try {
+    await FileSystem.readAsStringAsync(uri, {
+      encoding: FileSystem.EncodingType.Base64,
+      position: 0,
+      length: 1,
+    });
+    return true;
+  } catch (_error) {
+    return false;
+  }
+};
+
+const getMediaLibraryReadableUris = async (item) => {
+  if (!MediaLibrary?.getAssetInfoAsync) {
+    return [];
+  }
+
+  const refs = [
+    item?.id,
+    item?.backup_metadata?.asset_id,
+    item?.backup_metadata?.id,
+    item?.local_uri,
+  ].filter(Boolean);
+  const uris = [];
+
+  for (const ref of refs) {
+    try {
+      const info = await MediaLibrary.getAssetInfoAsync(ref);
+      [info?.localUri, info?.uri].forEach((uri) => {
+        if (typeof uri === "string" && uri && !uris.includes(uri)) {
+          uris.push(uri);
+        }
+      });
+    } catch (_error) {
+      // Asset refs differ by Expo SDK and platform; try the next available ref.
+    }
+  }
+
+  return uris;
+};
+
+const copyReadableBackupUri = async (item, sourceUri) => {
+  if (!sourceUri) {
+    return null;
+  }
+
+  const target = getReadableBackupCacheUri(item, sourceUri);
+  await FileSystem.copyAsync({ from: sourceUri, to: target });
+  const copiedSize = await getLocalFileSize(target);
+  const readable = copiedSize > 0 && (await canReadBackupUriContent(target));
+
+  return readable ? { uri: target, size: copiedSize } : null;
 };
 
 const createReadableBackupUri = async (item) => {
@@ -291,30 +376,43 @@ const createReadableBackupUri = async (item) => {
   logger.backup("BACKUP_FILE_NORMALIZE_REQUEST", getBackupLogContext(item));
 
   try {
-    const normalizedUri = await normalizeUploadUri(item.local_uri, sanitizeFileName(item.file_name));
-    const copiedSize = await getLocalFileSize(normalizedUri);
+    const candidates = Array.from(new Set([
+      item.local_uri,
+      ...(await getMediaLibraryReadableUris(item)),
+    ].filter(Boolean)));
 
-    if (copiedSize > 0) {
-      logger.backup("BACKUP_FILE_NORMALIZED", getBackupLogContext(item, {
-        uri: normalizedUri,
-        fileSize: copiedSize,
-        responseBody: {
-          exists: true,
-          canRead: true,
-          size: copiedSize,
-          filename: item.file_name,
-          extension: getExtension({ ...item, local_uri: normalizedUri }),
-        },
-      }));
-      return { uri: normalizedUri, size: copiedSize };
+    for (const candidateUri of candidates) {
+      let readableFile = null;
+
+      try {
+        const normalizedUri = await normalizeUploadUri(candidateUri, sanitizeFileName(item.file_name));
+        readableFile = await copyReadableBackupUri(item, normalizedUri);
+      } catch (_error) {
+        readableFile = null;
+      }
+
+      if (readableFile?.uri && readableFile.size > 0) {
+        logger.backup("BACKUP_FILE_NORMALIZED", getBackupLogContext(item, {
+          uri: readableFile.uri,
+          fileSize: readableFile.size,
+          responseBody: {
+            exists: true,
+            canRead: true,
+            size: readableFile.size,
+            filename: item.file_name,
+            extension: getExtension({ ...item, local_uri: readableFile.uri }),
+          },
+        }));
+        return readableFile;
+      }
     }
 
     logger.backupWarn("BACKUP_FILE_NORMALIZED", getBackupLogContext(item, {
-      uri: normalizedUri,
+      uri: item.local_uri,
       responseBody: {
         exists: false,
         canRead: false,
-        size: copiedSize,
+        size: await getLocalFileSize(item.local_uri),
       },
     }));
   } catch (error) {
@@ -332,8 +430,9 @@ const resolveBackupItemFile = async (item) => {
   logger.backup("BACKUP_FILE_RESOLVE_START", getBackupLogContext(item));
   const localSize = await getLocalFileSize(item.local_uri);
   const readable = (await canReadBackupUri(item.local_uri));
+  const readableContent = readable && (await canReadBackupUriContent(item.local_uri));
 
-  if (readable && isLocalFileUri(item.local_uri)) {
+  if (readableContent && isLocalFileUri(item.local_uri)) {
     logger.backup("BACKUP_FILE_RESOLVED", getBackupLogContext(item, {
       fileSize: localSize || fileSize,
       responseBody: {
@@ -356,19 +455,19 @@ const resolveBackupItemFile = async (item) => {
     });
   }
 
-  console.warn("[UploadWorker] File is not directly readable; keeping item queued with unknown size", {
+  console.warn("[UploadWorker] File is not directly readable; skipping upload until media access is refreshed", {
     id: item.id,
     name: item.file_name,
     size: fileSize ?? "unknown",
   });
-  logger.backupError("BACKUP_FILE_RESOLVE_FAILED", getBackupLogContext(item, {
+  logger.backupWarn("BACKUP_FILE_RESOLVE_SKIPPED", getBackupLogContext(item, {
     responseBody: {
       exists: false,
       canRead: false,
       size: fileSize ?? null,
     },
   }));
-  return item;
+  throw createUnreadableBackupFileError(item);
 };
 
 const cleanupReadableBackupFile = async (item) => {
@@ -424,12 +523,6 @@ const filterQueueItemsByMediaTypes = (items, mediaTypes) => {
 
   const allowedTypes = new Set(mediaTypes);
   return items.filter((item) => allowedTypes.has(getQueueItemKind(item)));
-};
-
-const uploadUnknownSizeFile = async ({ uploadId, item, token, signal, onProgress }) => {
-  throw new Error(
-    "Backup upload of unknown size is not supported by the current backend contract. Ensure file_size is known before uploading."
-  );
 };
 
 const runWithConcurrency = async (items, limit, worker) => {
@@ -564,7 +657,7 @@ export const backupService = {
             notifyBackupMediaCompleted(completedExisting, { source: "existing_file_status" });
             return completedExisting;
           }
-        } catch (error) {
+        } catch (_error) {
           // A miss here just means the backend does not already have the file.
         }
       }
@@ -767,7 +860,7 @@ export const backupService = {
       return completedItem;
     } catch (error) {
       if (
-        error?.name === "AbortError" ||
+        isAbortError(error) ||
         error?.name === "SyncStoppedError" ||
         error?.name === "ItemCanceledError" ||
         error?.name === "ItemPausedError" ||
@@ -791,6 +884,22 @@ export const backupService = {
         await backupQueueStore.update(current.id, {
           status: BACKUP_QUEUE_STATUS.PENDING,
           error: "",
+        });
+        throw error;
+      }
+
+      if (error?.code === "UNREADABLE_BACKUP_FILE" || error?.name === "UnreadableBackupFileError") {
+        logger.backupWarn("BACKUP_QUEUE_SKIPPED_UNREADABLE_FILE", getBackupLogContext(current, {
+          responseBody: error?.message,
+          statusCode: null,
+          stackTrace: error?.stack,
+        }));
+        await backupQueueStore.update(current.id, {
+          status: BACKUP_QUEUE_STATUS.FAILED,
+          error: error.message,
+          attempts: Number(current.attempts || 0) + 1,
+          next_retry_at: null,
+          last_error_code: error.code || error.name,
         });
         throw error;
       }
@@ -825,7 +934,13 @@ export const backupService = {
 
     let hasFailures = false;
 
-    const concurrency = Math.max(1, Math.min(5, Number(options.concurrency || 3)));
+    const concurrency = Math.max(
+      1,
+      Math.min(
+        MAX_BACKUP_UPLOAD_CONCURRENCY,
+        Number(options.concurrency || DEFAULT_BACKUP_UPLOAD_CONCURRENCY)
+      )
+    );
 
     await runWithConcurrency(activeItems, concurrency, async (item) => {
       if (!(await shouldContinueSync(options))) {
@@ -845,11 +960,17 @@ export const backupService = {
         return result;
       } catch (error) {
         if (
+          isAbortError(error) ||
           error?.name === "SyncStoppedError" ||
           error?.name === "ItemCanceledError" ||
           error?.name === "ItemPausedError" ||
           error?.message === STOPPED_REASON
         ) {
+          return null;
+        }
+
+        if (error?.code === "UNREADABLE_BACKUP_FILE" || error?.name === "UnreadableBackupFileError") {
+          console.warn(`[UploadWorker] Skipped unreadable media item ${item.id}:`, error?.message);
           return null;
         }
 

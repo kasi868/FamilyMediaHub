@@ -9,15 +9,6 @@ export const MIN_RESUME_SECONDS = 0.5;
 export const END_CLEAR_REMAINING_SECONDS = 30;
 export const COMPLETE_REMAINING_SECONDS = 15;
 
-const LOCAL_PROGRESS_PREFIXES = ["file://", "content://", "ph://", "data:", "/data/", "/storage/", "/sdcard/"];
-
-const isLocalProgressKey = (value) => {
-  const normalized = String(value || "");
-  if (!normalized) return false;
-
-  return LOCAL_PROGRESS_PREFIXES.some((prefix) => normalized.startsWith(prefix));
-};
-
 const getRemoteProgressKey = (itemOrKey) => {
   const mediaId = getMediaItemId(itemOrKey);
   if (mediaId !== undefined && mediaId !== null && String(mediaId).trim() !== "") {

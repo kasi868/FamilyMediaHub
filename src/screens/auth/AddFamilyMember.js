@@ -1,6 +1,5 @@
 import React, { useMemo, useState } from "react";
 import {
-  ActivityIndicator,
   Alert,
   Image,
   Modal,
@@ -10,7 +9,6 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from "react-native";
@@ -79,7 +77,7 @@ const formatBackendDate = (date) => {
 };
 
 export default function AddFamilyMember({ navigation, route }) {
-  const { createChild, currentUser, isSubmitting, profile, authToken } = useAuth();
+  const { createChild, isSubmitting, profile, authToken } = useAuth();
   const [fullName, setFullName] = useState("");
   const [relationship, setRelationship] = useState("");
   const [dateOfBirth, setDateOfBirth] = useState(null);
@@ -174,7 +172,7 @@ export default function AddFamilyMember({ navigation, route }) {
     }
 
     return nextErrors;
-  }, [email, fullName, password, relationship, username]);
+  }, [email, fullName, relationship, username]);
 
   const pickImage = async () => {
     const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();

@@ -14,12 +14,34 @@ const CACHE_TABLE = "media_cache";
 const QUEUE_KEY = "@family-media-hub/backup-queue";
 const META_KEY = "@family-media-hub/backup-meta";
 const TABLE_NAME = "backup_queue";
+const SQLITE_BUSY_RETRY_COUNT = 5;
+const SQLITE_BUSY_RETRY_DELAY_MS = 120;
 
 const now = () => new Date().toISOString();
 const createLocalId = () =>
   `backup-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
 const queueListeners = new Set();
+let queueOperation = Promise.resolve();
+
+const sleep = (durationMs) =>
+  new Promise((resolve) => setTimeout(resolve, Math.max(0, durationMs)));
+
+const runSerialized = async (operation) => {
+  const previous = queueOperation.catch(() => {});
+  let release;
+  queueOperation = new Promise((resolve) => {
+    release = resolve;
+  });
+
+  await previous;
+
+  try {
+    return await operation();
+  } finally {
+    release();
+  }
+};
 
 const notifyQueueChanged = () => {
   queueListeners.forEach((listener) => {
@@ -90,6 +112,35 @@ const isInvalidZeroByteQueueItem = (item = {}) => {
   const extension = fileName.split("?")[0].split(".").pop();
   const sourceExtensions = new Set(["js", "jsx", "ts", "tsx", "map", "json", "lock", "log", "tmp", "cache"]);
   return sourceExtensions.has(extension);
+};
+
+const isRollbackWithoutActiveTransactionError = (error) => {
+  const message = String(error?.message || error || "").toLowerCase();
+  return message.includes("rollback") && message.includes("no transaction is active");
+};
+
+const isDatabaseLockedError = (error) => {
+  const message = String(error?.message || error || "").toLowerCase();
+  return message.includes("database is locked") || message.includes("sqlite_busy");
+};
+
+const retryWhenDatabaseLocked = async (operation) => {
+  let lastError = null;
+
+  for (let attempt = 0; attempt <= SQLITE_BUSY_RETRY_COUNT; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      lastError = error;
+      if (!isDatabaseLockedError(error) || attempt >= SQLITE_BUSY_RETRY_COUNT) {
+        throw error;
+      }
+
+      await sleep(SQLITE_BUSY_RETRY_DELAY_MS * (attempt + 1));
+    }
+  }
+
+  throw lastError;
 };
 
 const getQueueItemKind = (item = {}) => {
@@ -291,14 +342,20 @@ const createSQLiteStore = () => {
   let dbPromise = null;
   const getDb = async () => {
     if (!dbPromise) {
-      dbPromise = SQLite.openDatabaseAsync("family-media-hub-backup.db");
+      dbPromise = SQLite.openDatabaseAsync("family-media-hub-backup.db").then(async (db) => {
+        await db.runAsync("PRAGMA busy_timeout = 5000").catch(() => {});
+        await db.runAsync("PRAGMA journal_mode = WAL").catch(() => {});
+        return db;
+      });
     }
 
     return dbPromise;
   };
 
-  const run = async (sql, params = []) => (await getDb()).runAsync(sql, params);
-  const getAll = async (sql, params = []) => (await getDb()).getAllAsync(sql, params);
+  const run = async (sql, params = []) =>
+    retryWhenDatabaseLocked(() => getDb().then((db) => db.runAsync(sql, params)));
+  const getAll = async (sql, params = []) =>
+    retryWhenDatabaseLocked(() => getDb().then((db) => db.getAllAsync(sql, params)));
   const upsertSql = () => {
     const placeholders = queueItemColumns.map(() => "?").join(", ");
     const assignments = queueItemColumns
@@ -360,7 +417,6 @@ const createSQLiteStore = () => {
       await run(`CREATE INDEX IF NOT EXISTS idx_backup_queue_status_updated ON ${TABLE_NAME} (status, updated_at DESC)`);
       await run(`CREATE INDEX IF NOT EXISTS idx_backup_queue_dedup_key ON ${TABLE_NAME} (dedup_key)`);
       await run(`CREATE INDEX IF NOT EXISTS idx_backup_queue_upload_id ON ${TABLE_NAME} (upload_id)`);
-
       // Schema Migration: Add duration column if it's missing in existing installations
       try {
         const tableInfo = await getAll(`PRAGMA table_info(${TABLE_NAME})`);
@@ -415,14 +471,34 @@ const createSQLiteStore = () => {
       const nextItems = items.map(normalizeQueueItem);
       const db = await getDb();
       const sql = upsertSql();
-      const writeItems = async () => {
+      const writeItems = async (database = db) => {
         for (const nextItem of nextItems) {
-          await db.runAsync(sql, toSqlValues(nextItem));
+          await retryWhenDatabaseLocked(() => database.runAsync(sql, toSqlValues(nextItem)));
         }
       };
 
-      if (typeof db.withTransactionAsync === "function") {
-        await db.withTransactionAsync(writeItems);
+      if (typeof db.withExclusiveTransactionAsync === "function") {
+        try {
+          await db.withExclusiveTransactionAsync(writeItems);
+        } catch (error) {
+          if (!isRollbackWithoutActiveTransactionError(error)) {
+            throw error;
+          }
+
+          console.warn("[BackupQueueStore] SQLite batch transaction rollback failed; retrying queue writes without transaction.", error);
+          await writeItems();
+        }
+      } else if (typeof db.withTransactionAsync === "function") {
+        try {
+          await db.withTransactionAsync(() => writeItems(db));
+        } catch (error) {
+          if (!isRollbackWithoutActiveTransactionError(error)) {
+            throw error;
+          }
+
+          console.warn("[BackupQueueStore] SQLite batch transaction rollback failed; retrying queue writes without transaction.", error);
+          await writeItems();
+        }
       } else {
         await writeItems();
       }
@@ -499,7 +575,7 @@ const getStore = async () => {
 
   try {
     await activeStore.init();
-  } catch (error) {
+  } catch (_error) {
     activeStore = fallbackStore;
     await activeStore.init();
   }
@@ -531,7 +607,7 @@ export const backupQueueStore = {
     queueListeners.add(listener);
     return () => queueListeners.delete(listener);
   },
-  init: async () => getStore(),
+  init: async () => runSerialized(() => getStore()),
   createItem: (asset, defaults = {}) =>
     normalizeQueueItem({
       id: defaults.id || asset.id,
@@ -548,49 +624,49 @@ export const backupQueueStore = {
       child_id: defaults.child_id,
       status: defaults.status,
     }),
-  getAll: async () => (await getStore()).getAll(),
+  getAll: async () => runSerialized(async () => (await getStore()).getAll()),
   getActive: async (limit) => {
-    const items = await (await getStore()).getActive();
+    const items = await runSerialized(async () => (await getStore()).getActive());
     return Number.isFinite(Number(limit)) ? items.slice(0, Number(limit)) : items;
   },
-  getById: async (id) => (await getStore()).getById(id),
+  getById: async (id) => runSerialized(async () => (await getStore()).getById(id)),
   getRecent: async (limit = 10) => {
-    const items = await (await getStore()).getAll();
+    const items = await runSerialized(async () => (await getStore()).getAll());
     return items.slice(0, Math.max(0, Number(limit) || 10));
   },
   getMeta: async () => backupQueueMetaStore.get(),
-  getQueueStats: async () => createQueueStats(await (await getStore()).getAll()),
+  getQueueStats: async () => runSerialized(async () => createQueueStats(await (await getStore()).getAll())),
   upsert: async (item) => {
-    const result = await (await getStore()).upsert(item);
+    const result = await runSerialized(async () => (await getStore()).upsert(item));
     notifyQueueChanged();
     return result;
   },
   upsertMany: async (items = []) => {
-    const result = await (await getStore()).upsertMany(items);
+    const result = await runSerialized(async () => (await getStore()).upsertMany(items));
     if (result.length) {
       notifyQueueChanged();
     }
     return result;
   },
   update: async (id, updates) => {
-    const result = await (await getStore()).update(id, updates);
+    const result = await runSerialized(async () => (await getStore()).update(id, updates));
     if (result) {
       notifyQueueChanged();
     }
     return result;
   },
   remove: async (id) => {
-    const result = await (await getStore()).remove(id);
+    const result = await runSerialized(async () => (await getStore()).remove(id));
     notifyQueueChanged();
     return result;
   },
   clearComplete: async () => {
-    const result = await (await getStore()).clearComplete();
+    const result = await runSerialized(async () => (await getStore()).clearComplete());
     notifyQueueChanged();
     return result;
   },
   clearInvalidZeroByte: async () => {
-    const result = await (await getStore()).clearInvalidZeroByte();
+    const result = await runSerialized(async () => (await getStore()).clearInvalidZeroByte());
     notifyQueueChanged();
     return result;
   },

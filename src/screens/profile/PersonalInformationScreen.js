@@ -15,6 +15,7 @@ import { useTheme } from "../../context/ThemeContext";
 export default function PersonalInformationScreen({ navigation, onOpenMenu }) {
   const { viewerProfile } = useProfile();
   const { theme } = useTheme();
+  const profile = viewerProfile || {};
 
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
@@ -33,14 +34,14 @@ export default function PersonalInformationScreen({ navigation, onOpenMenu }) {
               <Ionicons name="person" size={40} color={theme.mutedText} />
             </View>
           )}
-          <Text style={[styles.name, { color: theme.text }]}>{profile.name}</Text>
-          <Text style={[styles.role, { color: theme.subText }]}>{profile.role}</Text>
+          <Text style={[styles.name, { color: theme.text }]}>{profile.name || "Family Member"}</Text>
+          <Text style={[styles.role, { color: theme.subText }]}>{profile.role || "Member"}</Text>
         </View>
 
         <View style={[styles.card, { backgroundColor: theme.card, shadowColor: theme.shadow }]}>
-          <InfoItem label="Full Name" value={profile.name} icon="person-outline" />
-          <InfoItem label="Username" value={profile.username} icon="at-outline" />
-          <InfoItem label="Email" value={profile.email} icon="mail-outline" />
+          <InfoItem label="Full Name" value={profile.name || "Not provided"} icon="person-outline" />
+          <InfoItem label="Username" value={profile.username || "Not provided"} icon="at-outline" />
+          <InfoItem label="Email" value={profile.email || "Not provided"} icon="mail-outline" />
           <InfoItem label="Phone Number" value={profile.phone || "Not provided"} icon="call-outline" isLast />
         </View>
       </ScrollView>

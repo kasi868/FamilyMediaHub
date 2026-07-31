@@ -7,35 +7,29 @@ import {
   StyleSheet,
   RefreshControl,
   Text,
-  TextInput,
   TouchableOpacity,
   View,
 } from "react-native";
 import { FlashList } from "@shopify/flash-list";
 import DateTimePicker from "@react-native-community/datetimepicker";
 import { Ionicons } from "@expo/vector-icons";
-import ThemedAvatar from "../../components/common/ThemedAvatar";
 import AppHeader from "../../components/navigation/AppHeader";
 import CachedImage from "../../components/media/CachedImage";
-import ImageViewer from "../../components/media/ImageViewer";
+import ImageViewer from "../../components/media/MediaViewer";
 import {
   FadeInView,
   MediaBadge,
   SearchFilterBar,
-  getFriendlyTitle,
   softShadow,
   ui,
 } from "../../components/media/MediaDesign";
 import { useProfile } from "../../context/ProfileContext";
 import { useTheme } from "../../context/ThemeContext";
-import { getImageThumbnailSource } from "../../utils/media";
+import { getImageThumbnailSource, getMediaItemId as getResolvedMediaItemId } from "../../utils/media";
 import { borderRadius, layout, spacing, typography } from "../../theme/designSystem";
 import { moderateScale } from "../../theme/responsive";
 import { galleryService } from "../../services/gallery";
 import { resolveMediaUri } from "../../services/api";
-
-const getItemFileName = (item) =>
-  String(item?.original_file_name || item?.stored_file_name || item?.file_path || item?.path || item?.uri || "");
 
 const formatGroupTitle = (dateString) => {
   const date = new Date(dateString);
@@ -74,18 +68,6 @@ const formatShortDate = (date) =>
     year: "numeric",
   });
 
-const formatImageDate = (dateString) => {
-  const date = new Date(dateString);
-  if (Number.isNaN(date.getTime())) {
-    return "Recent";
-  }
-
-  return date.toLocaleDateString(undefined, {
-    month: "short",
-    day: "numeric",
-  });
-};
-
 const getImageUri = (item) => {
   const resolvedPath = item?.file_path || item?.path || item?.uri || item?.local_uri || item?.localUri || item?.previewUri;
   return resolvedPath ? resolveMediaUri(resolvedPath) : null;
@@ -112,10 +94,22 @@ const getImageTileKey = (item, index, rowId) => {
   return `${rowId}-${stablePart}-${index}`;
 };
 
+const getImageSelectionId = (item) => {
+  const stablePart =
+    getResolvedMediaItemId(item) ??
+    item?.file_path ??
+    item?.previewUri ??
+    item?.stored_file_name ??
+    item?.original_file_name;
+
+  return stablePart == null ? null : String(stablePart);
+};
+
 export default function ImagesScreen({ navigation, onOpenMenu }) {
   const {
     viewerProfile,
     mediaItems,
+    children,
     selectedChildId,
     selectedChild,
     canManageMedia,
@@ -161,20 +155,31 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
     });
   }, []);
 
-  const handleBatchDelete = useCallback(() => {
-    const itemsToDelete = images.filter(item => selectedIds.has(item.id));
-    Alert.alert("Delete", `Delete ${selectedIds.size} photos?`, [
-      { text: "Cancel", style: "cancel" },
-      { text: "Delete", style: "destructive", onPress: async () => {
-          for (const item of itemsToDelete) await moveMediaToRecycleBin(item);
-          exitSelectionMode();
-      }}
-    ]);
-  }, [images, selectedIds, moveMediaToRecycleBin, exitSelectionMode]);
-
   const getAuthenticatedImageSource = useCallback(
     (item) => getImageThumbnailSource(item, authToken),
     [authToken]
+  );
+
+  const getImageMetadata = useCallback(
+    (item) => {
+      const childId = getMediaChildId(item);
+      const matchedChild =
+        childId !== null
+          ? children?.find((child) => String(child?.id) === String(childId))
+          : selectedChild;
+
+      return {
+        child_id: childId ?? selectedChildId,
+        child_name:
+          matchedChild?.name ||
+          matchedChild?.full_name ||
+          matchedChild?.username ||
+          selectedChild?.name ||
+          selectedChild?.full_name ||
+          selectedChild?.username,
+      };
+    },
+    [children, selectedChild, selectedChildId]
   );
 
   const onRefresh = useCallback(async () => {
@@ -218,6 +223,20 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
     });
   }, [endDate, isChildAccount, mediaItems, sceneReady, searchQuery, selectedChildId, startDate, isDateReversed, syncState]);
 
+  const handleBatchDelete = useCallback(() => {
+    const itemsToDelete = images.filter((item) => {
+      const itemId = getImageSelectionId(item);
+      return itemId && selectedIds.has(itemId);
+    });
+    Alert.alert("Move to Recycle Bin", `Move ${itemsToDelete.length} photos to Recycle Bin?`, [
+      { text: "Cancel", style: "cancel" },
+      { text: "Move", style: "destructive", onPress: async () => {
+          for (const item of itemsToDelete) await moveMediaToRecycleBin(item);
+          exitSelectionMode();
+      }}
+    ]);
+  }, [images, selectedIds, moveMediaToRecycleBin, exitSelectionMode]);
+
   const groupedImages = useMemo(() => {
     const groups = {};
 
@@ -260,12 +279,10 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
     [groupedImages, isGridView]
   );
 
-  const featuredImages = useMemo(() => images.slice(0, 3), [images]);
-  const latestImage = featuredImages[0];
-
   const openViewer = useCallback(
     (item) => {
-      const index = images.findIndex((currentItem) => currentItem.id === item.id);
+      const targetId = getImageSelectionId(item);
+      const index = images.findIndex((currentItem) => getImageSelectionId(currentItem) === targetId);
       setViewerIndex(index >= 0 ? index : 0);
       setViewerVisible(true);
     },
@@ -286,26 +303,30 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
 
         {section.rows.map((row) => (
           <View key={row.id} style={styles.pairRow}>
-            {row.items.map((item, itemIndex) => (
+            {row.items.map((item, itemIndex) => {
+              const itemId = getImageSelectionId(item);
+              const isSelected = itemId ? selectedIds.has(itemId) : false;
+
+              return (
               <TouchableOpacity
                 key={getImageTileKey(item, itemIndex, row.id)}
                 activeOpacity={0.9}
-                onPress={() => isSelectionMode ? toggleSelection(item.id) : openViewer(item)}
+                onPress={() => isSelectionMode ? itemId && toggleSelection(itemId) : openViewer(item)}
                 onLongPress={() => {
-                  if (!isSelectionMode) {
+                  if (!isSelectionMode && itemId) {
                     setIsSelectionMode(true);
-                    setSelectedIds(new Set([item.id]));
+                    setSelectedIds(new Set([itemId]));
                   }
                 }}
                 style={[
                   isGridView ? styles.pairTile : styles.listTile,
                   { 
                     backgroundColor: theme.card,
-                    borderWidth: selectedIds.has(item.id) ? 3 : 0,
+                    borderWidth: isSelected ? 3 : 0,
                     borderColor: theme.primary,
-                    transform: [{ scale: selectedIds.has(item.id) ? 0.92 : 1 }]
+                    transform: [{ scale: isSelected ? 0.92 : 1 }]
                   },
-                  isGridView && !selectedIds.has(item.id) && softShadow,
+                  isGridView && !isSelected && softShadow,
                 ]}
               >
                 {isGridView ? (
@@ -315,8 +336,8 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
                     <MediaBadge icon="image-outline" />
                     {isSelectionMode && (
                       <View style={styles.selectionOverlay}>
-                        <View style={[styles.checkCircle, selectedIds.has(item.id) && { backgroundColor: theme.primary, borderColor: theme.primary }]}>
-                          {selectedIds.has(item.id) && <Ionicons name="checkmark" size={10} color="#fff" />}
+                        <View style={[styles.checkCircle, isSelected && { backgroundColor: theme.primary, borderColor: theme.primary }]}>
+                          {isSelected && <Ionicons name="checkmark" size={10} color="#fff" />}
                         </View>
                       </View>
                     )}
@@ -335,7 +356,8 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
                   </View>
                 )}
               </TouchableOpacity>
-            ))}
+            );
+            })}
 
             {isGridView
               ? Array.from({ length: 4 - row.items.length }).map((_, spacerIndex) => (
@@ -346,7 +368,7 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
         ))}
       </FadeInView>
     ),
-    [getAuthenticatedImageSource, isGridView, openViewer, theme]
+    [getAuthenticatedImageSource, isGridView, isSelectionMode, openViewer, selectedIds, theme, toggleSelection]
   );
 
   const hasActiveFilters = Boolean(startDate || endDate || !isGridView || isDateReversed);
@@ -382,13 +404,31 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
 
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
-      <AppHeader
-        title="All Images"
-        onMenuPress={onOpenMenu}
-        onProfilePress={() => navigation.navigate("Profile")}
-        avatarUri={viewerProfile.image}
-        avatarName={viewerProfile.name}
-      />
+      {isSelectionMode ? (
+        <View style={[styles.selectionHeader, { backgroundColor: theme.card, paddingTop: moderateScale(8) }]}>
+          <TouchableOpacity onPress={exitSelectionMode} style={styles.headerIcon}>
+            <Ionicons name="close" size={24} color={theme.text} />
+          </TouchableOpacity>
+          <Text style={[styles.selectionCountText, { color: theme.text }]}>
+            {selectedIds.size} Selected
+          </Text>
+          {canManageMedia ? (
+            <TouchableOpacity onPress={handleBatchDelete} style={styles.headerIcon}>
+              <Ionicons name="trash-outline" size={23} color="#EF4444" />
+            </TouchableOpacity>
+          ) : (
+            <View style={styles.headerIcon} />
+          )}
+        </View>
+      ) : (
+        <AppHeader
+          title="All Images"
+          onMenuPress={onOpenMenu}
+          onProfilePress={() => navigation.navigate("Profile")}
+          avatarUri={viewerProfile.image}
+          avatarName={viewerProfile.name}
+        />
+      )}
 
       <FlashList
         data={layoutSections}
@@ -451,6 +491,7 @@ export default function ImagesScreen({ navigation, onOpenMenu }) {
         getImageUri={getImageUri}
         getImageSource={getAuthenticatedImageSource}
         getImageTitle={(item) => item?.original_file_name || item?.stored_file_name || "Image"}
+        getImageMetadata={getImageMetadata}
       />
 
       <Modal visible={filterVisible} transparent animationType="fade" onRequestClose={() => setFilterVisible(false)}>
@@ -719,6 +760,23 @@ const styles = StyleSheet.create({
     fontSize: typography.label,
     fontWeight: "800",
   },
+  selectionHeader: {
+    minHeight: moderateScale(58),
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: layout.screenPadding,
+  },
+  selectionCountText: {
+    fontSize: typography.body,
+    fontWeight: "900",
+  },
+  headerIcon: {
+    width: moderateScale(44),
+    height: moderateScale(44),
+    alignItems: "center",
+    justifyContent: "center",
+  },
   pairRow: {
     flexDirection: "row",
     justifyContent: "space-between",
@@ -774,6 +832,44 @@ const styles = StyleSheet.create({
   tileShade: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: "rgba(15,23,42,0.10)",
+  },
+  selectionOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(255,255,255,0.1)",
+    padding: moderateScale(6),
+  },
+  checkCircle: {
+    width: moderateScale(20),
+    height: moderateScale(20),
+    borderRadius: moderateScale(10),
+    borderWidth: 2,
+    borderColor: "#fff",
+    backgroundColor: "rgba(0,0,0,0.2)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  selectionActionBar: {
+    position: "absolute",
+    bottom: moderateScale(30),
+    left: moderateScale(20),
+    right: moderateScale(20),
+    minHeight: moderateScale(64),
+    borderRadius: moderateScale(32),
+    backgroundColor: "#111827",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-around",
+    paddingHorizontal: spacing.lg,
+    zIndex: 100,
+  },
+  actionItem: {
+    alignItems: "center",
+    gap: spacing.xs,
+  },
+  actionText: {
+    color: "#fff",
+    fontSize: typography.caption,
+    fontWeight: "800",
   },
   tileTopOverlay: {
     position: "absolute",

@@ -1,13 +1,11 @@
 import React from "react";
 import {
   View,
-  Image,
   Text,
   StyleSheet,
   TouchableOpacity,
   ScrollView,
 } from "react-native";
-import { Ionicons } from "@expo/vector-icons";
 import AppHeader from "../../components/navigation/AppHeader";
 import { useProfile } from "../../context/ProfileContext";
 import { useTheme } from "../../context/ThemeContext";

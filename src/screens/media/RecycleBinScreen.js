@@ -194,6 +194,29 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
   const { theme } = useTheme();
   const [viewerVisible, setViewerVisible] = useState(false);
   const [viewerIndex, setViewerIndex] = useState(0);
+  const [isSelectionMode, setIsSelectionMode] = useState(false);
+  const [selectedKeys, setSelectedKeys] = useState(new Set());
+
+  const exitSelectionMode = useCallback(() => {
+    setIsSelectionMode(false);
+    setSelectedKeys(new Set());
+  }, []);
+
+  const toggleSelection = useCallback((item) => {
+    const itemKey = getRecycleItemKey(item, 0);
+    setSelectedKeys((currentKeys) => {
+      const nextKeys = new Set(currentKeys);
+      if (nextKeys.has(itemKey)) {
+        nextKeys.delete(itemKey);
+        if (nextKeys.size === 0) {
+          setIsSelectionMode(false);
+        }
+      } else {
+        nextKeys.add(itemKey);
+      }
+      return nextKeys;
+    });
+  }, []);
 
   useEffect(() => {
     if (authToken) {
@@ -228,11 +251,28 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
     [sections]
   );
 
+  const selectedItems = useMemo(
+    () => viewerItems.filter((item) => selectedKeys.has(getRecycleItemKey(item, 0))),
+    [selectedKeys, viewerItems]
+  );
+
   const openViewer = useCallback((item) => {
+    if (isSelectionMode) {
+      toggleSelection(item);
+      return;
+    }
     const index = viewerItems.findIndex((currentItem) => getRecycleItemKey(currentItem, 0) === getRecycleItemKey(item, 0));
     setViewerIndex(index >= 0 ? index : 0);
     setViewerVisible(true);
-  }, [viewerItems]);
+  }, [isSelectionMode, toggleSelection, viewerItems]);
+
+  const enterSelectionMode = useCallback((item) => {
+    if (!canManageMedia) {
+      return;
+    }
+    setIsSelectionMode(true);
+    setSelectedKeys(new Set([getRecycleItemKey(item, 0)]));
+  }, [canManageMedia]);
 
   const confirmRestore = useCallback((item) => {
     Alert.alert(
@@ -271,6 +311,61 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
     );
   }, [permanentlyDeleteMedia]);
 
+  const confirmBatchRestore = useCallback(() => {
+    if (!selectedItems.length) {
+      return;
+    }
+
+    Alert.alert(
+      "Restore Items",
+      `Restore ${selectedItems.length} selected item${selectedItems.length === 1 ? "" : "s"} from Recycle Bin?`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Restore",
+          onPress: async () => {
+            try {
+              for (const item of selectedItems) {
+                await restoreMediaFromRecycleBin(item);
+              }
+              exitSelectionMode();
+            } catch (error) {
+              Alert.alert("Unable to restore", error?.message || "Please try again.");
+            }
+          },
+        },
+      ]
+    );
+  }, [exitSelectionMode, restoreMediaFromRecycleBin, selectedItems]);
+
+  const confirmBatchPermanentDelete = useCallback(() => {
+    if (!selectedItems.length) {
+      return;
+    }
+
+    Alert.alert(
+      "Delete Permanently",
+      `Permanently delete ${selectedItems.length} selected item${selectedItems.length === 1 ? "" : "s"}? This cannot be undone.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Delete",
+          style: "destructive",
+          onPress: async () => {
+            try {
+              for (const item of selectedItems) {
+                await permanentlyDeleteMedia(item);
+              }
+              exitSelectionMode();
+            } catch (error) {
+              Alert.alert("Unable to delete", error?.message || "Please try again.");
+            }
+          },
+        },
+      ]
+    );
+  }, [exitSelectionMode, permanentlyDeleteMedia, selectedItems]);
+
   const renderPreview = useCallback((item) => {
     const category = getNormalizedCategory(item);
 
@@ -291,6 +386,8 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
 
   const renderGridItem = useCallback((item) => {
     const category = getNormalizedCategory(item);
+    const itemKey = getRecycleItemKey(item, 0);
+    const isSelected = selectedKeys.has(itemKey);
     const itemName =
       item?.original_file_name ||
       item?.stored_file_name ||
@@ -301,12 +398,28 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
     return (
       <View key={getRecycleItemKey(item, 0)} style={styles.gridCell}>
         <TouchableOpacity
-          style={[styles.gridTile, { backgroundColor: theme.card }]}
+          style={[
+            styles.gridTile,
+            {
+              backgroundColor: theme.card,
+              borderColor: theme.primary,
+              borderWidth: isSelected ? 3 : 0,
+              transform: [{ scale: isSelected ? 0.94 : 1 }],
+            },
+          ]}
           onPress={() => openViewer(item)}
+          onLongPress={() => enterSelectionMode(item)}
           activeOpacity={0.88}
         >
           {renderPreview(item)}
           <View style={styles.tileScrim} />
+          {isSelectionMode ? (
+            <View style={styles.selectionOverlay}>
+              <View style={[styles.checkCircle, isSelected && { backgroundColor: theme.primary, borderColor: theme.primary }]}>
+                {isSelected ? <Ionicons name="checkmark" size={11} color="#FFFFFF" /> : null}
+              </View>
+            </View>
+          ) : null}
           <View style={styles.tileMeta}>
             <Text style={styles.itemTitle} numberOfLines={1}>
               {itemName}
@@ -316,7 +429,7 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
             </Text>
           </View>
         </TouchableOpacity>
-        {canManageMedia ? (
+        {canManageMedia && !isSelectionMode ? (
           <View style={styles.tileActions}>
             <TouchableOpacity
               style={[styles.actionButton, { backgroundColor: theme.primary }]}
@@ -336,7 +449,17 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
         ) : null}
       </View>
     );
-  }, [canManageMedia, renderPreview, confirmRestore, confirmPermanentDelete, openViewer, theme]);
+  }, [
+    canManageMedia,
+    confirmPermanentDelete,
+    confirmRestore,
+    enterSelectionMode,
+    isSelectionMode,
+    openViewer,
+    renderPreview,
+    selectedKeys,
+    theme,
+  ]);
 
   const renderRow = useCallback(({ item: row }) => (
     <View style={styles.gridRow}>
@@ -349,13 +472,32 @@ export default function RecycleBinScreen({ navigation, onOpenMenu }) {
 
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
-      <AppHeader
-        title="Recycle Bin"
-        onMenuPress={onOpenMenu}
-        onProfilePress={() => navigation.navigate("Profile")}
-        avatarUri={viewerProfile?.image}
-        avatarName={viewerProfile?.name}
-      />
+      {isSelectionMode ? (
+        <View style={[styles.selectionHeader, { backgroundColor: theme.card }]}>
+          <TouchableOpacity onPress={exitSelectionMode} style={styles.headerIcon}>
+            <Ionicons name="close" size={24} color={theme.text} />
+          </TouchableOpacity>
+          <Text style={[styles.selectionCountText, { color: theme.text }]}>
+            {selectedKeys.size} Selected
+          </Text>
+          <View style={styles.headerActions}>
+            <TouchableOpacity onPress={confirmBatchRestore} style={styles.headerIcon}>
+              <Ionicons name="refresh" size={22} color={theme.primary} />
+            </TouchableOpacity>
+            <TouchableOpacity onPress={confirmBatchPermanentDelete} style={styles.headerIcon}>
+              <Ionicons name="trash-outline" size={23} color="#EF4444" />
+            </TouchableOpacity>
+          </View>
+        </View>
+      ) : (
+        <AppHeader
+          title="Recycle Bin"
+          onMenuPress={onOpenMenu}
+          onProfilePress={() => navigation.navigate("Profile")}
+          avatarUri={viewerProfile?.image}
+          avatarName={viewerProfile?.name}
+        />
+      )}
 
       <SectionList
         sections={sections}
@@ -419,6 +561,29 @@ const styles = StyleSheet.create({
     paddingHorizontal: SCREEN_HORIZONTAL_PADDING,
     paddingBottom: 24,
   },
+  selectionHeader: {
+    minHeight: 62,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: SCREEN_HORIZONTAL_PADDING,
+    paddingTop: 8,
+    paddingBottom: 8,
+  },
+  selectionCountText: {
+    fontSize: 15,
+    fontWeight: "900",
+  },
+  headerIcon: {
+    width: 44,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+  },
   sectionHeader: {
     paddingTop: 16,
     paddingBottom: 8,
@@ -453,6 +618,21 @@ const styles = StyleSheet.create({
   tileScrim: {
     ...StyleSheet.absoluteFillObject,
     backgroundColor: "rgba(0,0,0,0.16)",
+  },
+  selectionOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(255,255,255,0.08)",
+    padding: 6,
+  },
+  checkCircle: {
+    width: 21,
+    height: 21,
+    borderRadius: 11,
+    borderWidth: 2,
+    borderColor: "#FFFFFF",
+    backgroundColor: "rgba(0,0,0,0.22)",
+    alignItems: "center",
+    justifyContent: "center",
   },
   tileMeta: {
     position: "absolute",

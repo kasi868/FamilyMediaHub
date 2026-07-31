@@ -23,8 +23,10 @@ import {
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { Image as ExpoImage } from "expo-image";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import CachedImage from "./CachedImage";
+import { MediaMetadataSheet } from "./MediaMetadataSheet";
 import VideoPlayer from "./VideoPlayer";
 import ZoomableMedia from "./ZoomableMedia";
 import {
@@ -371,7 +373,7 @@ const MediaViewerPage = memo(function MediaViewerPage({
     }
     recoveryCountRef.current += 1;
     setPlayerRecoveryNonce((current) => current + 1);
-  }, [isActiveVideo, itemId]);
+  }, [isActiveVideo]);
 
   const handleContinueWatching = useCallback(() => {
     setResumeChoice("continue");
@@ -425,10 +427,14 @@ const MediaViewerPage = memo(function MediaViewerPage({
   if (type === "video" && isActiveVideo) {
     return (
       <View style={[styles.page, { width, height }]}>
-        <TouchableOpacity
+        <ZoomableMedia
           style={styles.pageTapLayer}
-          activeOpacity={1}
-          onPress={showResumePrompt ? undefined : onSingleTap}
+          resetKey={itemId}
+          onZoomChange={handleZoomChange}
+          onSingleTap={showResumePrompt ? undefined : onSingleTap}
+          onSwipeDown={onClose}
+          panActivation="zoomed"
+          controls={false}
         >
           {shouldMountVideoPlayer ? (
             <VideoPlayer
@@ -454,7 +460,7 @@ const MediaViewerPage = memo(function MediaViewerPage({
               </View>
             </View>
           )}
-        </TouchableOpacity>
+        </ZoomableMedia>
         <ContinueWatchingModal
           visible={showResumePrompt}
           thumbnailSource={posterSource}
@@ -486,10 +492,11 @@ const MediaViewerPage = memo(function MediaViewerPage({
 
   return (
     <View style={[styles.page, { width, height }]}>
-      <View style={styles.pageContent} onTouchEnd={onSingleTap}>
+      <View style={styles.pageContent}>
         <ZoomableMedia
           resetKey={itemId}
           onZoomChange={handleZoomChange}
+          onSingleTap={onSingleTap}
           onSwipeDown={onClose}
           panActivation="zoomed"
         >
@@ -497,6 +504,7 @@ const MediaViewerPage = memo(function MediaViewerPage({
             source={imageSource}
             placeholder={posterSource}
             style={imageStyle}
+            pointerEvents="none"
             contentFit="contain"
             transition={80}
           />
@@ -521,6 +529,7 @@ export default function MediaViewer({
   getImageUri,
   getImageSource,
   getImageTitle,
+  getImageMetadata,
   progressOwner = null,
 }) {
   const { authToken } = useAuth();
@@ -531,6 +540,7 @@ export default function MediaViewer({
   const { width, height } = useWindowDimensions();
   const [menuVisible, setMenuVisible] = useState(false);
   const [controlsVisible, setControlsVisible] = useState(true);
+  const [metadataVisible, setMetadataVisible] = useState(false);
   const [zoomedItemId, setZoomedItemId] = useState(null);
 
 
@@ -578,6 +588,13 @@ export default function MediaViewer({
   );
 
   const title = useMemo(() => getItemTitle(activeItem), [activeItem, getItemTitle]);
+  const activeMetadata = useMemo(
+    () => ({
+      ...(activeItem || {}),
+      ...(getImageMetadata?.(activeItem) || {}),
+    }),
+    [activeItem, getImageMetadata]
+  );
   const subtitle = useMemo(
     () => (items.length ? `${currentIndex + 1} of ${items.length}` : ""),
     [currentIndex, items.length]
@@ -598,6 +615,7 @@ export default function MediaViewer({
 
     setControlsVisible(true);
     setMenuVisible(false);
+    setMetadataVisible(false);
     setZoomedItemId(null);
 
     autoHideTimer.current = setTimeout(() => {
@@ -610,6 +628,7 @@ export default function MediaViewer({
 
   useEffect(() => {
     setZoomedItemId(null);
+    setMetadataVisible(false);
   }, [currentIndex]);
 
   const prefetchGenerationRef = useRef(0);
@@ -806,19 +825,17 @@ export default function MediaViewer({
     resetAutoHide();
   }, [resetAutoHide]);
 
-  const handleScrollBeginDrag = useCallback(() => {
-  }, [currentIndex]);
+  const handleScrollBeginDrag = useCallback(() => {}, []);
 
   const handleFavorite = useCallback(() => {
     Alert.alert("Favorite", "Favorite will be available soon.");
   }, []);
 
-  const handleEdit = useCallback(() => {
-    Alert.alert("Edit", "Editing tools will be available soon.");
-  }, []);
-
   const handleInfo = useCallback(() => {
-    Alert.alert("Info", "Item details will be available soon.");
+    clearTimeout(autoHideTimer.current);
+    setControlsVisible(true);
+    setMenuVisible(false);
+    setMetadataVisible((current) => !current);
   }, []);
 
   const renderItem = useCallback(
@@ -879,8 +896,9 @@ export default function MediaViewer({
       presentationStyle="overFullScreen"
       statusBarTranslucent
     >
-      <StatusBar hidden={visible} barStyle="light-content" translucent backgroundColor="transparent" />
-      <View style={styles.container}>
+      <GestureHandlerRootView style={styles.gestureRoot}>
+        <StatusBar hidden={visible} barStyle="light-content" translucent backgroundColor="transparent" />
+        <View style={styles.container}>
         <FlatList
           ref={listRef}
           data={items}
@@ -978,13 +996,6 @@ export default function MediaViewer({
             <Ionicons name="heart-outline" size={26} color="#fff" />
             <Text style={styles.actionLabel}>Favorite</Text>
           </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.actionButton}
-            onPress={handleEdit}
-          >
-            <Ionicons name="create-outline" size={26} color="#fff" />
-            <Text style={styles.actionLabel}>Edit</Text>
-          </TouchableOpacity>
           {onDelete ? (
             <TouchableOpacity style={styles.actionButton} onPress={handleDelete}>
               <Ionicons name="trash-outline" size={26} color="#FCA5A5" />
@@ -1005,13 +1016,23 @@ export default function MediaViewer({
             <Text style={styles.actionLabel}>Info</Text>
           </TouchableOpacity>
         </Animated.View>
-      </View>
+        <MediaMetadataSheet
+          visible={metadataVisible}
+          title={title}
+          metadata={activeMetadata}
+        />
+        </View>
+      </GestureHandlerRootView>
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
 
+  gestureRoot: {
+    flex: 1,
+    backgroundColor: "#000",
+  },
   container: {
     flex: 1,
     backgroundColor: "#000",

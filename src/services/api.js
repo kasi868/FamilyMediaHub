@@ -38,6 +38,11 @@ function createApiError(message, status, data) {
   return error;
 }
 
+const isAbortError = (error) =>
+  error?.name === "AbortError" ||
+  String(error?.message || "").toLowerCase() === "aborted" ||
+  String(error?.message || "").toLowerCase().includes("abort");
+
 async function parseResponse(response) {
   const contentType = response.headers.get("content-type") || "";
   const isJson = contentType.includes("application/json");
@@ -161,6 +166,10 @@ export async function apiRequest(endpoint, options = {}) {
   try {
     return await executeRequest(apiBaseUrl);
   } catch (error) {
+    if (isAbortError(error)) {
+      throw error;
+    }
+
     if (isBackupEndpoint) {
       backupApiLogger.backupError("BACKUP_HTTP_FAILED", {
         ...backupLogContext,
@@ -178,10 +187,6 @@ export async function apiRequest(endpoint, options = {}) {
       method: requestOptions.method,
       endpoint,
     });
-
-    if (error?.name === "AbortError") {
-      throw error;
-    }
 
     if (isNetworkConnectivityError(error)) {
       const discovery = await discoverBackend({ force: true, keepExistingOnFailure: false }).catch(() => null);

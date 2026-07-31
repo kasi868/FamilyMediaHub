@@ -26,7 +26,7 @@ const getStackTrace = () => {
   }
 };
 
-const normalizePayload = (payload) => {
+const normalizePayload = (payload, { includeStack = false } = {}) => {
   const next = { ...(payload || {}) };
 
   for (const field of REQUIRED_BACKUP_LOG_FIELDS) {
@@ -35,7 +35,7 @@ const normalizePayload = (payload) => {
     }
   }
 
-  if (!next.stackTrace) {
+  if (includeStack && !next.stackTrace) {
     next.stackTrace = getStackTrace();
   }
 
@@ -58,5 +58,6 @@ export const createBackupLogger = (scope) => ({
   error: (message, payload) => console.error(`[${scope}] ${message}`, serialize(payload) || ""),
   backup: (event, payload) => console.log(`[${scope}] ${event}`, serialize(normalizePayload(payload)) || ""),
   backupWarn: (event, payload) => console.warn(`[${scope}] ${event}`, serialize(normalizePayload(payload)) || ""),
-  backupError: (event, payload) => console.error(`[${scope}] ${event}`, serialize(normalizePayload(payload)) || ""),
+  backupError: (event, payload) =>
+    console.error(`[${scope}] ${event}`, serialize(normalizePayload(payload, { includeStack: true })) || ""),
 });

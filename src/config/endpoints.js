@@ -1,4 +1,4 @@
-﻿export const ENDPOINTS = {
+export const ENDPOINTS = {
   auth: {
     register: "/auth/register",
     login: "/auth/login",
@@ -73,6 +73,7 @@
   },
   backup: {
     health: "/health",
+    device: "/backup/device",
     init: "/backup/init",
     upload: (uploadId) => `/backup/upload/${encodeURIComponent(uploadId)}`,
     status: (uploadId) => `/backup/status/${encodeURIComponent(uploadId)}`,

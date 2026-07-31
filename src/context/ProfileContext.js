@@ -18,6 +18,7 @@ import { mediaService } from "../services/mediaService";
 import { mediaFilterService } from "../services/media/MediaFilterService";
 import { userService } from "../services/userService";
 import { logError, logEvent } from "../utils/logger";
+import { getMediaItemId } from "../utils/media";
 import {
   getDefaultAuthenticatedRoute,
   isChildAccount,
@@ -175,14 +176,6 @@ const getFamilyParentId = (user) => {
   );
 };
 
-const getParentProfile = (user) =>
-  user?.parent ||
-  user?.parent_profile ||
-  user?.parentProfile ||
-  user?.parent_user ||
-  user?.parentUser ||
-  null;
-
 const getCurrentChildProfile = (user) =>
   user?.child ||
   user?.child_profile ||
@@ -317,7 +310,7 @@ const loadBackupMedia = async (token, childId = null) => {
         }
 
         const itemChildId = item?.child_id ?? item?.childId ?? item?.child_profile_id ?? item?.childProfileId ?? null;
-        return itemChildId === null || String(itemChildId) === String(childId);
+        return itemChildId !== null && String(itemChildId) === String(childId);
       });
   } catch (error) {
     logError("[BACKUP_MEDIA_LIST_FAILED]", error, { childId });
@@ -328,6 +321,12 @@ const loadBackupMedia = async (token, childId = null) => {
 const getMediaRecycleKey = (item) =>
   String(
     item?.id ??
+      item?.media_id ??
+      item?.mediaId ??
+      item?.digital_file_id ??
+      item?.digitalFileId ??
+      item?.file_id ??
+      item?.fileId ??
       item?.file_path ??
       item?.previewUri ??
       item?.stored_file_name ??
@@ -921,7 +920,7 @@ export function ProfileProvider({ children }) {
 
   const moveMediaToRecycleBin = useCallback(async (item) => {
     const recycleKey = getMediaRecycleKey(item);
-    const mediaId = item?.id ?? item?.media_id ?? item?.mediaId;
+    const mediaId = getMediaItemId(item);
 
     if (!recycleKey || !mediaId) {
       throw new Error("Media id is required to delete this item.");
@@ -966,7 +965,7 @@ export function ProfileProvider({ children }) {
 
   const restoreMediaFromRecycleBin = useCallback(async (item) => {
     const recycleKey = getMediaRecycleKey(item);
-    const mediaId = item?.id ?? item?.media_id ?? item?.mediaId;
+    const mediaId = getMediaItemId(item);
 
     if (!recycleKey || !mediaId) {
       throw new Error("Media id is required to restore this item.");
@@ -997,7 +996,7 @@ export function ProfileProvider({ children }) {
 
   const permanentlyDeleteMedia = useCallback(async (item) => {
     const recycleKey = getMediaRecycleKey(item);
-    const mediaId = item?.id ?? item?.media_id ?? item?.mediaId;
+    const mediaId = getMediaItemId(item);
 
     if (!recycleKey || !mediaId) {
       throw new Error("Media id is required to permanently delete this item.");

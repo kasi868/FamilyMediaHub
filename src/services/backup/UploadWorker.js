@@ -4,6 +4,11 @@ import { createBackupLogger } from "../../utils/backupLogger";
 
 const logger = createBackupLogger("UploadWorker");
 
+const isAbortError = (error) =>
+  error?.name === "AbortError" ||
+  String(error?.message || "").toLowerCase() === "aborted" ||
+  String(error?.message || "").toLowerCase().includes("abort");
+
 export class UploadWorker {
   constructor({ retryManager = new RetryManager(), service = backupService } = {}) {
     this.retryManager = retryManager;
@@ -31,7 +36,7 @@ export class UploadWorker {
       await this.retryManager.recordSuccess(result);
       return result;
     } catch (error) {
-      if (error?.name === "AbortError" || error?.name === "SyncStoppedError") {
+      if (isAbortError(error) || error?.name === "SyncStoppedError") {
         throw error;
       }
 

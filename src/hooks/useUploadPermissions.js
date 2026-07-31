@@ -1,5 +1,5 @@
 import { Alert, Platform } from "react-native";
-import PermissionManager from "../services/PermissionManager";
+import { PermissionManager } from "../services/PermissionManager";
 import { UPLOAD_CATEGORIES, normalizeUploadCategory } from "../utils/pickerUtils";
 
 export default function useUploadPermissions() {

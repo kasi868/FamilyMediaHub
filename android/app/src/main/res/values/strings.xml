@@ -1,5 +1,10 @@
 <resources>
   <string name="app_name">Family Media Hub</string>
+  <string name="backup_notification_title">Family Media Hub backup</string>
+  <string name="backup_notification_running">Backup is running in the background.</string>
+  <string name="backup_notification_paused">Backup paused.</string>
+  <string name="backup_notification_channel_name">Backup status</string>
+  <string name="backup_notification_channel_description">Shows active media backup progress.</string>
   <string name="expo_splash_screen_resize_mode" translatable="false">contain</string>
   <string name="expo_splash_screen_status_bar_translucent" translatable="false">false</string>
 </resources>

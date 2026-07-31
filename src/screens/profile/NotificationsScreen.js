@@ -136,6 +136,17 @@ export default function NotificationsScreen({ navigation, onOpenMenu }) {
   const { viewerProfile } = useProfile();
   const [activeTab, setActiveTab] = useState("All");
 
+  const navigateToProfile = () => {
+    navigation.navigate("MainTabs", { screen: "Profile" });
+  };
+
+  const navigateToMediaTab = (mediaTab = "Gallery") => {
+    navigation.navigate("MainTabs", {
+      screen: "Gallery",
+      params: { mediaTab },
+    });
+  };
+
   const listData = useMemo(() => {
     const filtered =
       activeTab === "All"
@@ -155,19 +166,41 @@ export default function NotificationsScreen({ navigation, onOpenMenu }) {
   }, [activeTab]);
 
   const handleNotificationPress = (item) => {
-    console.log("Notification pressed:", item.id);
+    if (item.type === "Comments" || item.type === "Likes") {
+      navigateToMediaTab("Images");
+      return;
+    }
+
+    if (item.type === "Uploads") {
+      navigateToMediaTab("Gallery");
+      return;
+    }
+
+    navigateToProfile();
   };
 
   const handleActionPress = (item) => {
-    console.log("Notification action:", item.button, item.id);
+    if (item.button === "Say Hello") {
+      navigateToProfile();
+      return;
+    }
+
+    if (item.button === "View Album" || item.button === "View Memory") {
+      navigateToMediaTab("Gallery");
+      return;
+    }
+
+    if (item.button === "Reply") {
+      navigateToMediaTab("Images");
+    }
   };
 
   return (
     <View style={styles.container}>
       <AppHeader
         title="Notifications"
-        onOpenMenu={onOpenMenu}
-        onProfilePress={() => navigation.navigate("Profile")}
+        onMenuPress={onOpenMenu}
+        onProfilePress={navigateToProfile}
         avatarUri={viewerProfile.image}
         avatarName={viewerProfile.name}
       />

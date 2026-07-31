@@ -12,10 +12,33 @@ export const getLoggedInChildId = (user) =>
   user?.profile?.id ||
   null;
 
+export const isChildAccount = (user) =>
+  String(user?.account_type || user?.accountType || "").toLowerCase() === "child" ||
+  Boolean(user?.parent_id && getLoggedInChildId(user));
+
+const registeredDeviceIdByUserKey = new Map();
+
+const getUserDeviceCacheKey = (user) =>
+  user?.id || user?.username || user?.email || null;
+
+const rememberRegisteredDeviceId = (user, deviceId) => {
+  const key = getUserDeviceCacheKey(user);
+  if (key && deviceId) {
+    registeredDeviceIdByUserKey.set(String(key), deviceId);
+  }
+  return deviceId || null;
+};
+
+const getRememberedRegisteredDeviceId = (user) => {
+  const key = getUserDeviceCacheKey(user);
+  return key ? registeredDeviceIdByUserKey.get(String(key)) || null : null;
+};
+
 export const getRegisteredDeviceId = (user, parentDevices) =>
   user?.device_id ||
   user?.deviceId ||
   user?.device?.id ||
+  getRememberedRegisteredDeviceId(user) ||
   parentDevices?.[0]?.id ||
   null;
 
@@ -83,13 +106,31 @@ export const ensureRegisteredDevice = async ({
         loadDeviceChildren,
       }).catch(() => {});
     }
-    return existingDeviceId;
+    return rememberRegisteredDeviceId(currentUser, existingDeviceId);
   }
 
   const devicePayload = createDevicePayload(currentUser);
   const matchingDevice = findMatchingDevice(parentDevices, devicePayload);
   if (matchingDevice?.id) {
-    return matchingDevice.id;
+    return rememberRegisteredDeviceId(currentUser, matchingDevice.id);
+  }
+
+  const backupDevice = await userService.ensureBackupDevice(devicePayload, authToken).catch(() => null);
+  if (backupDevice?.id) {
+    if (!isChildAccount(currentUser)) {
+      await refreshDevices?.().catch(() => {});
+    }
+    await ensureDeviceChildAssignment({
+      authToken,
+      deviceId: backupDevice.id,
+      childId,
+      loadDeviceChildren,
+    }).catch(() => {});
+    return rememberRegisteredDeviceId(currentUser, backupDevice.id);
+  }
+
+  if (isChildAccount(currentUser)) {
+    return null;
   }
 
   try {
@@ -102,7 +143,7 @@ export const ensureRegisteredDevice = async ({
         childId,
         loadDeviceChildren,
       }).catch(() => {});
-      return latestMatch.id;
+      return rememberRegisteredDeviceId(currentUser, latestMatch.id);
     }
 
     const createdDevice = await userService.createDevice(devicePayload, authToken);
@@ -114,7 +155,7 @@ export const ensureRegisteredDevice = async ({
       childId,
       loadDeviceChildren,
     }).catch(() => {});
-    return resolvedDeviceId;
+    return rememberRegisteredDeviceId(currentUser, resolvedDeviceId);
   } catch (error) {
     const message = String(error?.message || error?.data?.detail || "").toLowerCase();
     const duplicateDevice =
@@ -133,7 +174,7 @@ export const ensureRegisteredDevice = async ({
         childId,
         loadDeviceChildren,
       }).catch(() => {});
-      return resolvedDeviceId;
+      return rememberRegisteredDeviceId(currentUser, resolvedDeviceId);
     }
 
     throw error;

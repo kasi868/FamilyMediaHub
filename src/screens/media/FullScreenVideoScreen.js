@@ -373,7 +373,6 @@ export default function FullScreenVideoScreen({ route, navigation }) {
       </View>
 
       <View style={styles.actionBar}>
-        <ActionItem icon="create-outline" label="Edit" onPress={() => {}} color="#FFFFFF" />
         <ActionItem icon="share-outline" label="Share" onPress={handleShare} color="#FFFFFF" />
         {canManageMedia && (
           <ActionItem icon="trash-outline" label="Delete" onPress={handleDelete} color="#EF4444" />

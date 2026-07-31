@@ -26,6 +26,8 @@ export default function VerifyOTP({ navigation, route }) {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const inputs = useRef([]);
   const email = route.params?.email || "";
+  const devOtp = route.params?.devOtp || "";
+  const emailDeliveryFailed = Boolean(route.params?.emailDeliveryFailed);
 
   const handleBack = () => {
     if (navigation.canGoBack()) {
@@ -138,7 +140,10 @@ export default function VerifyOTP({ navigation, route }) {
   const handleResend = async () => {
     setTimer(30);
     try {
-      await authService.forgotPassword(email);
+      const response = await authService.forgotPassword(email);
+      if (response?.dev_otp) {
+        Alert.alert("OTP generated", `Email delivery failed, so use this development OTP: ${response.dev_otp}`);
+      }
     } catch (error) {
       Alert.alert("Unable to resend OTP", error.message);
     }
@@ -172,7 +177,11 @@ export default function VerifyOTP({ navigation, route }) {
         </View>
 
         <Text style={styles.title}>Enter Verification Code</Text>
-        <Text style={styles.subtitle}>We sent a 6-digit OTP to {email || "your email"}.</Text>
+        <Text style={styles.subtitle}>
+          {emailDeliveryFailed && devOtp
+            ? `Email delivery failed. Use development OTP ${devOtp}.`
+            : `We sent a 6-digit OTP to ${email || "your email"}.`}
+        </Text>
 
         <View style={styles.otpContainer}>
           {otp.map((digit, index) => (

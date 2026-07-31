@@ -49,7 +49,13 @@ export const getMediaUri = (item) => {
 };
 
 export const getExplicitMediaId = (item) =>
-  item?.media_id ?? item?.mediaId ?? item?.digital_file_id ?? item?.digitalFileId ?? null;
+  item?.media_id ??
+  item?.mediaId ??
+  item?.digital_file_id ??
+  item?.digitalFileId ??
+  item?.file_id ??
+  item?.fileId ??
+  null;
 
 export const getMediaItemId = (item) =>
   getExplicitMediaId(item) ?? item?.id ?? null;

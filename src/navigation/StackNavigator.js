@@ -291,7 +291,7 @@ const MediaTabs = React.memo(function MediaTabs({ navigation, route }) {
           return <GalleryScreen {...sceneProps} />;
       }
     },
-    [loadedRoutes, sceneProps, index]
+    [loadedRoutes, sceneProps]
   );
 
   const handleTabViewTouchStart = React.useCallback((e) => {

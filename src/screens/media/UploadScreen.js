@@ -30,7 +30,7 @@ import { ErrorModal, SuccessModal, UploadProgressModal } from "../../components/
 import { UploadSuccessModal } from "../../components/upload";
 import { softShadow, ui } from "../../components/media/MediaDesign";
 import { mediaService } from "../../services/mediaService";
-import PermissionManager from "../../services/PermissionManager";
+import { PermissionManager } from "../../services/PermissionManager";
 import { UploadStates } from "../../services/upload/UploadStateMachine";
 import { useAuth } from "../../hooks/useAuth";
 import useUploadPicker from "../../hooks/useUploadPicker";
@@ -78,24 +78,6 @@ const uploadActionTextByCategory = {
   images: "Upload Image",
   videos: "Upload Video",
   files: "Upload File",
-};
-
-const uploadPickerTitleByCategory = {
-  images: "Tap to choose images",
-  videos: "Tap to choose videos",
-  files: "Tap to choose files",
-};
-
-const uploadPickerSubtitleByCategory = {
-  images: "Photos from your gallery",
-  videos: "Videos from your gallery",
-  files: "Documents and other files",
-};
-
-const browseTextByCategory = {
-  images: "Browse Images",
-  videos: "Browse Videos",
-  files: "Browse Files",
 };
 
 const formatBytes = (bytes = 0) => {
@@ -173,36 +155,6 @@ const UploadStatsCard = ({ type = "images", total = 0, uploaded = 0, pending = 0
           <Text style={styles.smallStatText}>{total} total</Text>
           <Text style={styles.smallStatText}>{uploaded} uploaded</Text>
         </View>
-      </View>
-    </View>
-  );
-};
-
-const UploadEmptyState = ({ onPress }) => (
-  <Pressable onPress={onPress} style={styles.emptyStateWrap} accessibilityRole="button" accessibilityLabel="Choose files to upload">
-    <View style={styles.emptyIconWrap}>
-      <Ionicons name="cloud-upload-outline" size={48} color={ui.purple} />
-    </View>
-    <Text style={styles.emptyTitle}>No uploads yet</Text>
-    <Text style={styles.emptySubtitle}>Upload photos, videos and files to securely store your memories.</Text>
-    <View style={styles.emptyActionWrap}>
-      <Text style={styles.emptyActionText}>Tap to choose files</Text>
-    </View>
-  </Pressable>
-);
-
-const UploadProgressIndicator = ({ fileName, progress, speedBps, remainingSeconds, uploadedBytes, totalBytes, phase, mode }) => {
-  const percent = Math.round((progress || 0) * 100);
-  return (
-    <View style={styles.progressIndicator} accessibilityRole="progressbar" accessibilityValue={{ now: percent, min: 0, max: 100 }}>
-      <View style={styles.progressHeader}>
-        <Text style={styles.progressFileName} numberOfLines={1}>{fileName}</Text>
-        <Text style={styles.progressPercent}>{percent}%</Text>
-      </View>
-      <View style={styles.progressTrack}><View style={[styles.progressFill, { width: `${percent}%` }]} /></View>
-      <View style={styles.progressMetaRow}>
-        <Text style={styles.progressMetaText}>{speedBps ? `${(speedBps/(1024*1024)).toFixed(1)} Mbps` : ""}</Text>
-        <Text style={styles.progressMetaText}>{remainingSeconds ? `${Math.ceil(remainingSeconds)}s left` : ""}</Text>
       </View>
     </View>
   );
@@ -1493,7 +1445,6 @@ export default function UploadScreen({ navigation, route }) {
 }
 
 // Alias StyleSheet to 's' to match the usage in the T style object below
-const s = StyleSheet;
 
 const styles = StyleSheet.create({
   container: {

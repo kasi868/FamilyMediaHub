@@ -50,13 +50,6 @@ const appendOptionalUploadFields = (target, payload) => {
   appendUploadField(target, "duration", payload.duration ?? payload.file?.duration);
 };
 
-const appendOptionalChunkedUploadFields = (target, payload) => {
-  appendUploadField(target, "child_id", payload.child_id);
-  appendUploadField(target, "device_id", payload.device_id);
-  appendUploadField(target, "subfolder", payload.subfolder);
-  appendUploadField(target, "duration", payload.duration ?? payload.file?.duration);
-};
-
 const getUploadId = (response) =>
   response?.upload_id || response?.uploadId || response?.id || null;
 

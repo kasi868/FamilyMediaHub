@@ -4,6 +4,7 @@ import { AppState, Platform } from "react-native";
 import { backupAutoSyncService } from "../services/backupAutoSyncService";
 import { backupBackgroundTask } from "../services/backupBackgroundTask";
 import { backupQueueStore } from "../services/backupQueueStore";
+import { backupStatusNotifier } from "../services/backupStatusNotifier";
 import { logError, logEvent } from "../utils/logger";
 import {
   ensureRegisteredDevice,
@@ -75,6 +76,7 @@ export function useBackupAutoSync({ authToken, currentUser, parentDevices, refre
       latestContextRef.current = null;
       await backupBackgroundTask.saveContext(null).catch(() => {});
       await backupBackgroundTask.unregister().catch(() => {});
+      await backupStatusNotifier.stopAndroidForeground({ body: "Backup stopped." }).catch(() => {});
     };
 
     const run = async (reason = "periodic") => {
@@ -272,6 +274,16 @@ export function useBackupAutoSync({ authToken, currentUser, parentDevices, refre
       });
 
       // Run once immediately on start.
+      if (Platform.OS === "android") {
+        await backupStatusNotifier.startAndroidWorker({
+          body: "Backup is starting...",
+        }).catch((error) => {
+          logError("[NATIVE_CRASH_CANDIDATE]", error, {
+            phase: "backup_foreground_worker_start",
+            platform: Platform.OS,
+          });
+        });
+      }
       await run("startup");
 
       startMediaWatcher();

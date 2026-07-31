@@ -4,6 +4,7 @@ import { Platform } from "react-native";
 import { getCurrentBackendBaseUrl } from "./backendDiscoveryService";
 import { backupService } from "./backupService";
 import { backupFileScanService } from "./backupFileScanService";
+import { backupStatusNotifier } from "./backupStatusNotifier";
 import { BACKUP_QUEUE_STATUS, backupQueueMetaStore, backupQueueStore } from "./backupQueueStore";
 import {
   checkMediaLibraryPermissions,
@@ -25,8 +26,38 @@ const SCAN_PAGE_SIZE = 250;
 const IOS_SCAN_PAGE_SIZE = 100;
 const HEALTH_TIMEOUT_MS = 3000;
 const STOPPED_REASON = "auto sync is disabled";
+export const BACKUP_ALREADY_RUNNING_REASON = "backup already running";
 const logger = createBackupLogger("BackupScan");
 const BACKUP_MEDIA_TYPES = ["photo", "video", "file"];
+
+const getBackupNotificationProgress = (progress = {}) => {
+  const phase = progress.phase || "backup";
+  const itemName = progress.item?.file_name;
+  const scanned = Number(progress.scanned || 0);
+  const discovered = Number(progress.discovered || 0);
+  const bytesReceived = Number(progress.bytesReceived || 0);
+  const totalBytes = Number(progress.totalBytes || 0);
+
+  if (phase === "scanning") {
+    return {
+      title: "Family Media Hub backup",
+      body: scanned > 0
+        ? `Scanning media: ${scanned} ready`
+        : discovered > 0
+          ? `Scanning media: ${discovered} found`
+          : "Scanning media...",
+      progress: scanned || discovered,
+      total: discovered,
+    };
+  }
+
+  return {
+    title: "Family Media Hub backup",
+    body: itemName ? `Uploading ${itemName}` : "Uploading media...",
+    progress: bytesReceived,
+    total: totalBytes,
+  };
+};
 
 export const DEFAULT_AUTO_SYNC_SETTINGS = {
   autoSyncEnabled: false,
@@ -473,6 +504,18 @@ const getDeviceMediaCounts = async () => {
 
 const scanMediaAssets = async (settings, options = {}) => {
   const lastScanAtTimestamp = options.lastScanAt ? new Date(options.lastScanAt).getTime() : 0;
+  const onProgress = typeof options.onProgress === "function" ? options.onProgress : null;
+  const emitProgress = async (progress) => {
+    if (!onProgress) {
+      return;
+    }
+
+    try {
+      await onProgress(progress);
+    } catch (error) {
+      logger.warn("Scan progress callback failed", { reason: error?.message || String(error) });
+    }
+  };
 
   if (!(await isAutoSyncEnabled(settings))) {
     return {
@@ -566,6 +609,14 @@ const scanMediaAssets = async (settings, options = {}) => {
           discovered.push({ ...asset, expectedBackupType: scanType });
         }
 
+        await emitProgress({
+          phase: "scanning",
+          scanStage: "discovering",
+          mediaType: scanType,
+          discovered: discovered.length,
+          scanned: 0,
+        });
+
         if (!response?.hasNextPage || !response?.endCursor) {
           break;
         }
@@ -582,9 +633,21 @@ const scanMediaAssets = async (settings, options = {}) => {
     logger.info("Discovery completed", { discovered: discovered.length });
   }
 
+  await emitProgress({
+    phase: "scanning",
+    scanStage: "processing",
+    discovered: discovered.length,
+    scanned: 0,
+  });
+
   const assets = [];
   const skipped = [];
   const seenAssetKeys = new Set();
+  const progressTypeCounts = {
+    photo: 0,
+    video: 0,
+    file: 0,
+  };
   let processingFailureCount = 0;
 
   for (const asset of discovered) {
@@ -625,6 +688,9 @@ const scanMediaAssets = async (settings, options = {}) => {
         fallbackSize,
       });
 
+      const expectedType = progressTypeCounts[asset.expectedBackupType] !== undefined
+        ? asset.expectedBackupType
+        : "file";
       assets.push({
         id: asset.id || asset.localIdentifier || createAutoBackupId(asset, fallbackSize),
         uri,
@@ -641,8 +707,8 @@ const scanMediaAssets = async (settings, options = {}) => {
         fileSize: fallbackSize || undefined,
         file_size: fallbackSize || null,
         duration: Number(info?.duration ?? asset.duration ?? 0),
-        mediaType: asset.expectedBackupType || info?.mediaType || asset.mediaType,
-        kind: asset.expectedBackupType,
+        mediaType: expectedType || info?.mediaType || asset.mediaType,
+        kind: expectedType,
         dedup_key: dedupKey,
         dedupKey,
         creationTime: info?.creationTime ?? asset.creationTime,
@@ -660,6 +726,16 @@ const scanMediaAssets = async (settings, options = {}) => {
         exif: backupMetadata.exif,
         backup_metadata: backupMetadata,
       });
+      progressTypeCounts[expectedType] += 1;
+
+      await emitProgress({
+        phase: "scanning",
+        scanStage: "processing",
+        mediaType: expectedType,
+        discovered: discovered.length,
+        scanned: assets.length,
+        typeCounts: { ...progressTypeCounts },
+      });
     } catch (error) {
       processingFailureCount += 1;
       if (processingFailureCount <= 3) {
@@ -673,6 +749,13 @@ const scanMediaAssets = async (settings, options = {}) => {
   if (__DEV__) {
     logger.info("Scan batch ready", { accepted: assets.length, discovered: discovered.length });
   }
+  await emitProgress({
+    phase: "scanning",
+    scanStage: "complete",
+    discovered: discovered.length,
+    scanned: assets.length,
+    typeCounts: { ...progressTypeCounts },
+  });
   return { assets, discoveredCount: discovered.length, skipped, deviceCounts };
 };
 
@@ -803,6 +886,34 @@ const prepareScannedAssetsForQueue = async (scanResult, { deviceId, childId, set
   return { queued, requeuedCount, stopped: false };
 };
 
+const resetInterruptedUploadsForServerVerification = async () => {
+  await backupQueueStore.init();
+  const items = await backupQueueStore.getAll();
+  const interruptedItems = items.filter((item) =>
+    [
+      BACKUP_QUEUE_STATUS.PENDING,
+      BACKUP_QUEUE_STATUS.UPLOADING,
+      BACKUP_QUEUE_STATUS.FAILED,
+    ].includes(item.status)
+  );
+
+  await Promise.all(
+    interruptedItems.map((item) =>
+      backupQueueStore.update(item.id, {
+        // Do not resume an old server upload session after a backup was
+        // stopped. A fresh init call validates the current database state.
+        upload_id: null,
+        bytes_received: 0,
+        status: BACKUP_QUEUE_STATUS.PENDING,
+        error: "",
+        next_retry_at: null,
+      })
+    )
+  );
+
+  return interruptedItems.length;
+};
+
 export const backupAutoSyncService = {
   subscribeSettings: (listener) => {
     settingsListeners.add(listener);
@@ -844,7 +955,13 @@ export const backupAutoSyncService = {
         last_autosync_phase: "stopped",
         last_autosync_error: "",
         stop_requested: true,
+        // The server may have changed while the backup was stopped.  On the
+        // next start, re-check locally completed items before trusting them.
+        verify_server_on_next_start: true,
       });
+      await backupStatusNotifier.stopAndroidForeground({
+        body: "Backup stopped.",
+      }).catch(() => {});
     }
 
     if (updates?.enabled === true || updates?.autoSyncEnabled === true) {
@@ -878,7 +995,11 @@ export const backupAutoSyncService = {
       last_autosync_error: "",
       last_autosync_scan_error: "",
       stop_requested: true,
+      verify_server_on_next_start: true,
     });
+    await backupStatusNotifier.stopAndroidForeground({
+      body: "Backup stopped.",
+    }).catch(() => {});
 
     notifySettingsListeners(nextSettings);
     return { stopped: true, skippedReason: STOPPED_REASON };
@@ -894,6 +1015,9 @@ export const backupAutoSyncService = {
       last_autosync_error: "",
       stop_requested: false,
     });
+    await backupStatusNotifier.stopAndroidForeground({
+      body: "Backup paused.",
+    }).catch(() => {});
 
     return { stopped: true };
   },
@@ -906,13 +1030,45 @@ export const backupAutoSyncService = {
     return nextSettings;
   },
 
-  scanAndEnqueue: async ({ deviceId, childId, settings, forceVerifyCompleted = false } = {}) => {
+  scanAndEnqueue: async ({ deviceId, childId, settings, forceVerifyCompleted = false, onScanProgress } = {}) => {
     const resolvedSettings = mergeSettings(settings || (await backupAutoSyncService.getSettings()));
     const meta = await backupQueueMetaStore.get();
     const currentBackendUrl = getCurrentBackendBaseUrl();
     const shouldVerifyCompleted =
       Boolean(forceVerifyCompleted) ||
       Boolean(currentBackendUrl && meta?.last_autosync_backend_url !== currentBackendUrl);
+    let lastPersistedScanCount = 0;
+    const handleScanProgress = async (progress = {}) => {
+      const scanned = Number(progress.scanned || 0);
+      const discovered = Number(progress.discovered || scanned || 0);
+      const typeCounts = progress.typeCounts || {};
+      const metaPatch = {
+        last_autosync_phase: progress.phase || "scanning",
+        last_autosync_scan_count: scanned,
+        last_autosync_discovered_count: discovered,
+      };
+
+      if (Number.isFinite(Number(typeCounts.photo))) {
+        metaPatch.last_autosync_photo_count = Number(typeCounts.photo || 0);
+      }
+
+      if (Number.isFinite(Number(typeCounts.video))) {
+        metaPatch.last_autosync_video_count = Number(typeCounts.video || 0);
+      }
+
+      if (Number.isFinite(Number(typeCounts.file))) {
+        metaPatch.last_autosync_file_count = Number(typeCounts.file || 0);
+      }
+
+      onScanProgress?.(progress);
+
+      if (progress.scanStage !== "complete" && scanned - lastPersistedScanCount < 10) {
+        return;
+      }
+
+      lastPersistedScanCount = scanned;
+      await backupQueueMetaStore.merge(metaPatch);
+    };
 
     if (!resolvedSettings.autoSyncEnabled || meta?.stop_requested) {
       await backupQueueMetaStore.merge({
@@ -931,7 +1087,9 @@ export const backupAutoSyncService = {
       return { queued: [], scanned: 0, skippedReason: "no backup device is linked" };
     }
 
-    const scanResult = await scanMediaAssets(resolvedSettings);
+    const scanResult = await scanMediaAssets(resolvedSettings, {
+      onProgress: handleScanProgress,
+    });
 
     if (resolvedSettings.mediaTypes.includes("file")) {
       const fileScanResult = await backupFileScanService.scanStoredDirectories();
@@ -941,6 +1099,14 @@ export const backupAutoSyncService = {
       if (Array.isArray(fileScanResult.assets) && fileScanResult.assets.length > 0) {
         scanResult.assets.push(...fileScanResult.assets);
         scanResult.discoveredCount = Number(scanResult.discoveredCount || 0) + fileScanResult.assets.length;
+        await handleScanProgress({
+          phase: "scanning",
+          scanStage: "processing",
+          mediaType: "file",
+          discovered: scanResult.discoveredCount,
+          scanned: scanResult.assets.length,
+          typeCounts: getAssetTypeStats(scanResult.assets),
+        });
       }
       if (Array.isArray(fileScanResult.skipped) && fileScanResult.skipped.length > 0) {
         scanResult.skipped.push(...fileScanResult.skipped.map((item) => item.uri || String(item)));
@@ -997,17 +1163,64 @@ export const backupAutoSyncService = {
     return { queued: queuePrep.queued, requeued: queuePrep.requeuedCount, scanned: scanResult.assets.length };
   },
 
-  runOnce: async ({ token, deviceId, childId, settings, onProgress, forceVerifyCompleted = false, forceRun = false } = {}) => {
+  runOnce: async ({ token, deviceId, childId, settings, onProgress, forceVerifyCompleted = false, forceRun = false, keepForegroundAlive = false } = {}) => {
     const resolvedSettings = mergeSettings(settings || (await backupAutoSyncService.getSettings()));
 
     const meta = await backupQueueMetaStore.get();
     if (!resolvedSettings.autoSyncEnabled || meta?.stop_requested || !token || !deviceId || (meta?.last_autosync_running && !forceRun)) {
-      return { skipped: true, skippedReason: !resolvedSettings.autoSyncEnabled || meta?.stop_requested ? STOPPED_REASON : undefined };
+      return {
+        skipped: true,
+        skippedReason:
+          !resolvedSettings.autoSyncEnabled || meta?.stop_requested
+            ? STOPPED_REASON
+            : meta?.last_autosync_running && !forceRun
+              ? BACKUP_ALREADY_RUNNING_REASON
+              : undefined,
+      };
     }
+
+    // A stopped backup cannot assume that its local COMPLETE records still
+    // exist on the backend (for example, if server database data was deleted).
+    // Re-scan those records once and let /backup/init confirm each item.
+    const shouldVerifyCompleted = Boolean(forceVerifyCompleted || meta?.verify_server_on_next_start);
 
     try {
       const runController = typeof AbortController === "undefined" ? null : new AbortController();
       activeRunController = runController;
+      const uploadQueuedItems = async () => {
+        await backupQueueMetaStore.merge({
+          last_autosync_phase: "uploading",
+        });
+
+        return backupService.resumeQueue(token, {
+          mediaTypes: resolvedSettings.mediaTypes,
+          concurrency: 2,
+          signal: runController?.signal,
+          shouldContinue: async () => backupAutoSyncService.isEnabled(),
+          onProgress: async (progress) => {
+            if (!(await backupAutoSyncService.isEnabled())) {
+              return;
+            }
+
+            await backupQueueMetaStore.merge({
+              last_autosync_phase: progress.phase || "uploading",
+              last_autosync_current_file: progress.item?.file_name || "",
+              last_autosync_bytes_received: progress.bytesReceived || 0,
+              last_autosync_total_bytes: progress.totalBytes || 0,
+            });
+            backupStatusNotifier.update(getBackupNotificationProgress(progress)).catch(() => {});
+            onProgress?.(progress);
+          },
+        });
+      };
+
+      await backupStatusNotifier.startAndroidForeground({
+        body: "Preparing backup...",
+      }).catch(() => {});
+      await backupStatusNotifier.update({
+        title: "Family Media Hub backup",
+        body: "Backup started.",
+      }).catch(() => {});
 
       // Set the persistent running flag
       await backupQueueMetaStore.merge({
@@ -1028,6 +1241,50 @@ export const backupAutoSyncService = {
         return getStopResult();
       }
 
+      if (shouldVerifyCompleted) {
+        await resetInterruptedUploadsForServerVerification();
+      }
+
+      const activeQueueItems = await backupQueueStore.getActive().catch(() => []);
+      if (activeQueueItems.length > 0 && !shouldVerifyCompleted) {
+        const completed = await uploadQueuedItems();
+
+        if (!(await isAutoSyncEnabled(resolvedSettings))) {
+          await backupQueueMetaStore.merge({
+            last_autosync_phase: "stopped",
+            last_autosync_running: false,
+          });
+          return {
+            queued: [],
+            scanned: 0,
+            completed,
+            skippedReason: STOPPED_REASON,
+          };
+        }
+
+        await backupQueueMetaStore.merge({
+          last_autosync_at: new Date().toISOString(),
+          last_autosync_completed_count: completed.length,
+          last_autosync_error: "",
+          last_autosync_phase: "idle",
+          last_autosync_running: false,
+          last_autosync_backend_url: getCurrentBackendBaseUrl() || "",
+        });
+        await backupStatusNotifier.update({
+          title: "Family Media Hub backup",
+          body: completed.length
+            ? `Backup resumed. ${completed.length} item${completed.length === 1 ? "" : "s"} uploaded.`
+            : "Backup checked. No queued uploads were ready.",
+          final: !keepForegroundAlive,
+        }).catch(() => {});
+
+        return {
+          queued: [],
+          scanned: 0,
+          completed,
+        };
+      }
+
       await backupQueueMetaStore.merge({
         last_autosync_phase: "scanning",
       });
@@ -1036,7 +1293,17 @@ export const backupAutoSyncService = {
         deviceId,
         childId,
         settings: resolvedSettings,
-        forceVerifyCompleted,
+        forceVerifyCompleted: shouldVerifyCompleted,
+        onScanProgress: (progress) => {
+          backupStatusNotifier.update(getBackupNotificationProgress({
+            phase: "scanning",
+            ...progress,
+          })).catch(() => {});
+          onProgress?.({
+            phase: "scanning",
+            ...progress,
+          });
+        },
       });
 
       if (scanResult.skippedReason === STOPPED_REASON || !(await isAutoSyncEnabled(resolvedSettings))) {
@@ -1050,28 +1317,14 @@ export const backupAutoSyncService = {
         };
       }
 
-      await backupQueueMetaStore.merge({
-        last_autosync_phase: "uploading",
-      });
+      if (shouldVerifyCompleted) {
+        await backupQueueMetaStore.merge({
+          verify_server_on_next_start: false,
+          last_autosync_database_check_at: new Date().toISOString(),
+        });
+      }
 
-      const completed = await backupService.resumeQueue(token, {
-        mediaTypes: resolvedSettings.mediaTypes,
-        signal: runController?.signal,
-        shouldContinue: async () => backupAutoSyncService.isEnabled(),
-        onProgress: async (progress) => {
-          if (!(await backupAutoSyncService.isEnabled())) {
-            return;
-          }
-
-          await backupQueueMetaStore.merge({
-            last_autosync_phase: progress.phase || "uploading",
-            last_autosync_current_file: progress.item?.file_name || "",
-            last_autosync_bytes_received: progress.bytesReceived || 0,
-            last_autosync_total_bytes: progress.totalBytes || 0,
-          });
-          onProgress?.(progress);
-        },
-      });
+      const completed = await uploadQueuedItems();
 
       if (!(await isAutoSyncEnabled(resolvedSettings))) {
         await backupQueueMetaStore.merge({
@@ -1093,6 +1346,13 @@ export const backupAutoSyncService = {
         last_autosync_running: false,
         last_autosync_backend_url: getCurrentBackendBaseUrl() || "",
       });
+      await backupStatusNotifier.update({
+        title: "Family Media Hub backup",
+        body: completed.length
+          ? `Backup complete. ${completed.length} item${completed.length === 1 ? "" : "s"} uploaded.`
+          : "Backup checked. No new uploads needed.",
+        final: !keepForegroundAlive,
+      }).catch(() => {});
 
       return {
         ...scanResult,
@@ -1111,6 +1371,11 @@ export const backupAutoSyncService = {
         last_autosync_phase: stopped ? "stopped" : "failed", // Keep failed state for debugging
         last_autosync_running: false,
       });
+      await backupStatusNotifier.update({
+        title: "Family Media Hub backup",
+        body: stopped ? "Backup paused." : `Backup needs attention: ${error?.message || "Auto sync failed"}`,
+        final: !keepForegroundAlive,
+      }).catch(() => {});
 
       if (stopped) {
         return getStopResult();

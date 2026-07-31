@@ -30,14 +30,27 @@ export default function VerifyIdentity({ navigation }) {
 
   const handleContinue = async () => {
     if (!email.trim()) {
-      Alert.alert("Email required", "Enter the email address for the account.");
+      Alert.alert("Account required", "Enter the username or email address for the account.");
       return;
     }
 
     try {
       setIsSubmitting(true);
-      await authService.forgotPassword(email.trim());
-      navigation.navigate("VerifyOTP", { email: email.trim() });
+      const response = await authService.forgotPassword(email.trim());
+      const nextParams = {
+        email: email.trim(),
+        devOtp: response?.dev_otp || null,
+        emailDeliveryFailed: Boolean(response?.email_delivery_failed),
+      };
+      if (response?.dev_otp) {
+        Alert.alert(
+          "OTP generated",
+          `Email delivery failed, so use this development OTP: ${response.dev_otp}`,
+          [{ text: "Continue", onPress: () => navigation.navigate("VerifyOTP", nextParams) }]
+        );
+        return;
+      }
+      navigation.navigate("VerifyOTP", nextParams);
     } catch (error) {
       Alert.alert("Unable to send OTP", error.message);
     } finally {
@@ -71,13 +84,13 @@ export default function VerifyIdentity({ navigation }) {
 
         <Text style={styles.title}>Request OTP</Text>
         <Text style={styles.subtitle}>
-          Enter your account email and we will send a verification code to reset the password.
+          Enter your username or email and we will send a verification code to the account email.
         </Text>
 
         <View style={styles.card}>
-          <Text style={styles.label}>Email Address</Text>
+          <Text style={styles.label}>Username or Email</Text>
           <TextInput
-            placeholder="Enter your email"
+            placeholder="Enter username or email"
             style={styles.input}
             value={email}
             onChangeText={setEmail}

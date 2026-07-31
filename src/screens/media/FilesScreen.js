@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Alert,
   InteractionManager,
@@ -7,22 +7,18 @@ import {
   Modal,
   Platform,
   Share as RNShare,
-  Share,
   StyleSheet,
   RefreshControl,
   Text,
   TouchableOpacity,
   View,
-  useWindowDimensions,
 } from "react-native";
 import VideoThumbnail from "../../components/media/VideoThumbnail";
 import CachedImage from "../../components/media/CachedImage";
 import { FlashList } from "@shopify/flash-list";
 import DateTimePicker from "@react-native-community/datetimepicker";
 import { Ionicons } from "@expo/vector-icons";
-import ThemedAvatar from "../../components/common/ThemedAvatar";
 import FileViewer from "../../components/media/FileViewer";
-import ImageViewer from "../../components/media/ImageViewer";
 import MediaViewer from "../../components/media/MediaViewer";
 import PdfThumbnail from "../../components/media/PdfThumbnail";
 import AppHeader from "../../components/navigation/AppHeader";
@@ -39,11 +35,9 @@ import { useProfile } from "../../context/ProfileContext";
 import { useTheme } from "../../context/ThemeContext";
 import { resolveMediaUri } from "../../services/api";
 import { SCREEN_HORIZONTAL_PADDING } from "../../theme/spacing";
-import { getMediaSource } from "../../utils/media";
+import { getMediaItemId as getResolvedMediaItemId, getMediaSource } from "../../utils/media";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { getOrCreateVideoThumbnailUri } from "../../utils/videoThumbnails";
 import { galleryService } from "../../services/gallery";
-import { mediaTypeResolver } from "../../services/media";
 
 const getFileItemKey = (item, index) => {
   const stablePart =
@@ -57,6 +51,17 @@ const getFileItemKey = (item, index) => {
   return `file-${stablePart}-${index}`;
 };
 
+const getFileSelectionId = (item) => {
+  const stablePart =
+    getResolvedMediaItemId(item) ??
+    item?.file_path ??
+    item?.previewUri ??
+    item?.stored_file_name ??
+    item?.original_file_name;
+
+  return stablePart == null ? null : String(stablePart);
+};
+
 const firstValue = (...values) => values.find((value) => Boolean(value));
 
 const getFileExtension = (value) => {
@@ -67,9 +72,6 @@ const getFileExtension = (value) => {
 
 const getContentType = (item) =>
   String(item?.content_type || item?.mime_type || item?.mimeType || item?.type || "").toLowerCase();
-
-const isMediaCategory = (category) =>
-  typeof category === "string" && /(image|images|video|videos)/i.test(category);
 
 const isImageExtension = (value) => {
   const extension = getFileExtension(value);
@@ -140,15 +142,6 @@ const getMediaChildId = (item) =>
   item?.childProfileId ??
   null;
 
-const isFileUpload = (item) => {
-  const contentType = getContentType(item);
-  const fileName = String(
-    item?.original_file_name || item?.stored_file_name || item?.file_path || item?.path || item?.uri || ""
-  );
-
-  return mediaTypeResolver.resolve({ ...item, name: fileName, mimeType: contentType }) === "file";
-};
-
 const getItemDate = (item) => {
   const date = new Date(item?.created_at || item?.createdAt || Date.now());
   return Number.isNaN(date.getTime()) ? new Date() : date;
@@ -189,9 +182,8 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
 
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
-  const { width: windowWidth } = useWindowDimensions();
   const [searchQuery, setSearchQuery] = useState("");
-  const [isGridView, setIsGridView] = useState(true);
+  const [isGridView] = useState(true);
   const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [filterVisible, setFilterVisible] = useState(false);
@@ -203,7 +195,6 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
   const [selectedImageFile, setSelectedImageFile] = useState(null);
   const [selectedVideoFile, setSelectedVideoFile] = useState(null);
   const [viewerVisible, setViewerVisible] = useState(false);
-  const [selectedVideoThumbnailUri, setSelectedVideoThumbnailUri] = useState(null);
   const [sceneReady, setSceneReady] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
@@ -234,10 +225,13 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
   }, []);
 
   const handleBatchDelete = useCallback(() => {
-    const itemsToDelete = files.filter(item => selectedIds.has(String(item.id)));
-    Alert.alert("Delete Files", `Delete ${selectedIds.size} files?`, [
+    const itemsToDelete = files.filter((item) => {
+      const itemId = getFileSelectionId(item);
+      return itemId && selectedIds.has(itemId);
+    });
+    Alert.alert("Move to Recycle Bin", `Move ${itemsToDelete.length} files to Recycle Bin?`, [
       { text: "Cancel", style: "cancel" },
-      { text: "Delete", style: "destructive", onPress: async () => {
+      { text: "Move", style: "destructive", onPress: async () => {
           for (const item of itemsToDelete) await moveMediaToRecycleBin(item);
           exitSelectionMode();
       }}
@@ -245,7 +239,10 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
   }, [files, selectedIds, moveMediaToRecycleBin, exitSelectionMode]);
 
   const handleBatchShare = useCallback(async () => {
-    const itemsToShare = files.filter(item => selectedIds.has(String(item.id)));
+    const itemsToShare = files.filter((item) => {
+      const itemId = getFileSelectionId(item);
+      return itemId && selectedIds.has(itemId);
+    });
     const uris = itemsToShare.map(item => getFileUri(item)).filter(Boolean);
 
     try {
@@ -253,7 +250,7 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
         message: `Sharing ${uris.length} files from Family Media Hub`,
         url: Platform.OS === 'ios' ? uris[0] : uris.join('\n'),
       });
-    } catch (error) {
+    } catch (_error) {
       Alert.alert("Error", "Could not share items.");
     }
   }, [files, selectedIds]);
@@ -338,25 +335,6 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
     []
   );
 
-  const handleShareFile = useCallback(async (item) => {
-    const fileUri = getFileUri(item);
-
-    if (!fileUri) {
-      Alert.alert("Share unavailable", "This file link is missing.");
-      return;
-    }
-
-    try {
-      await Share.share({
-        title: getFileTitle(item),
-        message: fileUri,
-        url: Platform.OS === "ios" ? fileUri : undefined,
-      });
-    } catch {
-      Alert.alert("Share unavailable", "This file could not be shared right now.");
-    }
-  }, [getFileTitle]);
-
   const confirmDeleteFile = useCallback((item) => {
     if (!canManageMedia) {
       return;
@@ -371,23 +349,6 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
       },
     ]);
   }, [canManageMedia, moveMediaToRecycleBin]);
-
-  const showFileActions = useCallback((item) => {
-    const actions = [
-      { text: "Share", onPress: () => handleShareFile(item) },
-      { text: "Cancel", style: "cancel" },
-    ];
-
-    if (canManageMedia) {
-      actions.splice(1, 0, {
-        text: "Delete",
-        style: "destructive",
-        onPress: () => confirmDeleteFile(item),
-      });
-    }
-
-    Alert.alert(getFileTitle(item), "File actions", actions);
-  }, [canManageMedia, confirmDeleteFile, getFileTitle, handleShareFile]);
 
   const openExternalFile = useCallback(async (item) => {
     const fileUri = getFileUri(item);
@@ -415,9 +376,6 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
     if (openCategory === "video") {
       setSelectedVideoFile(item);
       setViewerVisible(true);
-      setSelectedVideoThumbnailUri(null);
-      const thumbnailUri = await getOrCreateVideoThumbnailUri(item, getFileUri(item), { token: authToken });
-      setSelectedVideoThumbnailUri(thumbnailUri);
       return;
     }
 
@@ -436,7 +394,7 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
       const isImage = !isSvgFile(item) && (contentType.startsWith("image/") || isImageExtension(fileName));
       const isVideo = contentType.startsWith("video/") || isVideoExtension(fileName);
       const isPdf = getFileOpenCategory(item) === "pdf";
-      const itemId = String(item.id);
+      const itemId = getFileSelectionId(item);
       const isSelected = selectedIds.has(itemId);
 
       return (
@@ -451,9 +409,9 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
               transform: [{ scale: isSelected ? 0.94 : 1 }]
             }
           ]}
-          onPress={() => isSelectionMode ? toggleSelection(itemId) : openFileDirectly(item)}
+          onPress={() => isSelectionMode ? itemId && toggleSelection(itemId) : openFileDirectly(item)}
           onLongPress={() => {
-            if (!isSelectionMode) {
+            if (!isSelectionMode && itemId) {
               setIsSelectionMode(true);
               setSelectedIds(new Set([itemId]));
             }
@@ -493,18 +451,39 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
           </View>
       </TouchableOpacity>
     );
-    }, [getAuthenticatedFileSource, openFileDirectly, showFileActions, theme]
+    }, [authToken, getAuthenticatedFileSource, isSelectionMode, openFileDirectly, selectedIds, theme, toggleSelection]
   );
 
   return (
     <View style={[styles.container, { backgroundColor: theme.background }]}>
-      <AppHeader
-        title="Documents & Files"
-        onMenuPress={onOpenMenu}
-        onProfilePress={() => navigation.navigate("Profile")}
-        avatarUri={viewerProfile?.image}
-        avatarName={viewerProfile?.name}
-      />
+      {isSelectionMode ? (
+        <View style={[styles.selectionHeader, { backgroundColor: theme.card, paddingTop: insets.top + 8 }]}>
+          <TouchableOpacity onPress={exitSelectionMode} style={styles.headerIcon}>
+            <Ionicons name="close" size={24} color={theme.text} />
+          </TouchableOpacity>
+          <Text style={[styles.selectionCountText, { color: theme.text }]}>
+            {selectedIds.size} Selected
+          </Text>
+          <View style={styles.headerActions}>
+            <TouchableOpacity onPress={handleBatchShare} style={styles.headerIcon}>
+              <Ionicons name="share-social-outline" size={22} color={theme.text} />
+            </TouchableOpacity>
+            {canManageMedia ? (
+              <TouchableOpacity onPress={handleBatchDelete} style={styles.headerIcon}>
+                <Ionicons name="trash-outline" size={23} color="#EF4444" />
+              </TouchableOpacity>
+            ) : null}
+          </View>
+        </View>
+      ) : (
+        <AppHeader
+          title="Documents & Files"
+          onMenuPress={onOpenMenu}
+          onProfilePress={() => navigation.navigate("Profile")}
+          avatarUri={viewerProfile?.image}
+          avatarName={viewerProfile?.name}
+        />
+      )}
 
       <SearchFilterBar
         value={searchQuery}
@@ -631,7 +610,7 @@ export default function FilesScreen({ navigation, onOpenMenu }) {
         getFileTitle={getFileTitle}
       />
 
-      <ImageViewer
+      <MediaViewer
         images={selectedImageFile ? [selectedImageFile] : []}
         initialIndex={0}
         visible={Boolean(selectedImageFile)}
@@ -692,6 +671,27 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
     borderWidth: 1,
+  },
+  selectionHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 16,
+    paddingBottom: 12,
+  },
+  selectionCountText: {
+    fontSize: 16,
+    fontWeight: "900",
+  },
+  headerIcon: {
+    width: 44,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center",
   },
   listContent: {
     paddingBottom: 132,
@@ -760,6 +760,44 @@ const styles = StyleSheet.create({
   previewContent: {
     width: "100%",
     height: "100%",
+  },
+  selectionOverlay: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: "rgba(255,255,255,0.1)",
+    padding: 6,
+  },
+  checkCircle: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 2,
+    borderColor: "#fff",
+    backgroundColor: "rgba(0,0,0,0.2)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  selectionActionBar: {
+    position: "absolute",
+    bottom: 30,
+    left: 20,
+    right: 20,
+    height: 64,
+    borderRadius: 32,
+    backgroundColor: "#111827",
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-around",
+    paddingHorizontal: 20,
+    zIndex: 100,
+  },
+  actionItem: {
+    alignItems: "center",
+    gap: 4,
+  },
+  actionText: {
+    color: "#fff",
+    fontSize: 10,
+    fontWeight: "800",
   },
   iconLarge: {
     width: "100%",

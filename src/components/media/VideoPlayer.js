@@ -1,4 +1,4 @@
-﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppState, Pressable, StyleSheet, Text, TouchableOpacity, View } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { VideoView, useVideoPlayer } from "expo-video";
@@ -183,7 +183,7 @@ export default function VideoPlayer({
           playbackRequestedRef.current = true;
           player.play();
         }
-      } catch (error) {
+      } catch (_error) {
         // Initial autoplay can fail depending on platform playback policy.
       }
       return undefined;
@@ -382,7 +382,7 @@ export default function VideoPlayer({
       } else {
         player.play();
       }
-    } catch (error) {
+    } catch (_error) {
       // Ignore transient playback toggle failures.
     }
   }, [onControlsInteraction, player]);
@@ -395,7 +395,7 @@ export default function VideoPlayer({
       player.currentTime = nextTime;
       setCurrentTime(nextTime);
       setControlsVisible(true);
-    } catch (error) {
+    } catch (_error) {
       // Ignore transient seek failures.
     }
   }, [onControlsInteraction, player]);

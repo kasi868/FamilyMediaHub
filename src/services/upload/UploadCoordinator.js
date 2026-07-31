@@ -5,8 +5,6 @@ import { UploadStates } from "./UploadStateMachine";
 import UploadPersistenceStore from "./persistence/UploadPersistenceStore";
 import PersistentUploadQueue, { createQueueItem } from "./queue/PersistentUploadQueue";
 import { VideoUploadService } from "../video/VideoUploadService";
-import { apiRequest } from "../api";
-import { ENDPOINTS } from "../../config/endpoints";
 import { normalizeUploadUri, normalizeUploadFile } from "../../utils/fileUtils";
 import { mapUploadError } from "./UploadErrorMapper";
 

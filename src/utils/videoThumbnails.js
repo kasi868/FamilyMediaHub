@@ -8,7 +8,6 @@ const THUMBNAIL_DIR = `${FileSystem.cacheDirectory}video-thumbnails/`;
 // NOTE: Bound memory to avoid long-session OOM.
 const memoryCache = new Map(); // videoUri -> localThumbnailUri (bounded)
 const pendingThumbnails = new Map(); // videoUri -> Promise
-const MEMORY_CACHE_MAX_ENTRIES = 40;
 const CONCURRENCY_LIMIT = 3;
 let activeThumbnailGenerations = 0;
 const thumbnailWaitQueue = [];
@@ -29,16 +28,6 @@ const releaseThumbnailSlot = () => {
   if (next) next();
 };
 
-const touchMemoryCache = (key, value) => {
-  if (!key || !value) return;
-  if (memoryCache.has(key)) memoryCache.delete(key);
-  memoryCache.set(key, value);
-  while (memoryCache.size > MEMORY_CACHE_MAX_ENTRIES) {
-    // Evict oldest insertion
-    const oldestKey = memoryCache.keys().next().value;
-    memoryCache.delete(oldestKey);
-  }
-};
 // Note: In a full production build, SQLite would be used to store mapping of 
 // videoUri -> localCachePath to survive cache wipes and look up instantly.
 

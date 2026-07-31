@@ -9,7 +9,6 @@ import {
   Text,
   RefreshControl,
   Share as RNShare,
-  TextInput,
   TouchableOpacity,
   View,
   Modal,
@@ -18,14 +17,10 @@ import {
 } from "react-native";
 
 import { FlashList } from "@shopify/flash-list";
-// react-native-reanimated is not installed in this project.
-// Replace reanimated usage with plain React Native components.
-const Animated = { View: View };
 
 import DateTimePicker from "@react-native-community/datetimepicker";
 import { Ionicons } from "@expo/vector-icons";
 import { useFocusEffect } from "@react-navigation/native";
-import ThemedAvatar from "../../components/common/ThemedAvatar";
 import AppHeader from "../../components/navigation/AppHeader";
 import CachedImage from "../../components/media/CachedImage";
 import FileViewer from "../../components/media/FileViewer";
@@ -34,16 +29,12 @@ import PdfThumbnail from "../../components/media/PdfThumbnail";
 import VideoThumbnail from "../../components/media/VideoThumbnail";
 import {
   FadeInView,
-  FileChip,
   ImageTile,
   MediaBadge,
-  PlayButton,
   SearchFilterBar,
   getFileTone,
-  formatDuration,
   getFriendlyTitle,
   getReadableSize,
-  sharedStyles,
   softShadow,
   ui,
 } from "../../components/media/MediaDesign";
@@ -51,13 +42,18 @@ import { useProfile } from "../../context/ProfileContext";
 import { useTheme } from "../../context/ThemeContext";
 import { borderRadius, layout, spacing, typography } from "../../theme/designSystem";
 import { moderateScale } from "../../theme/responsive";
-import { getImageThumbnailSource, getMediaSource, getMediaUri } from "../../utils/media";
+import {
+  getImageThumbnailSource,
+  getMediaItemId as getResolvedMediaItemId,
+  getMediaSource,
+  getMediaUri,
+} from "../../utils/media";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { getOrCreateVideoThumbnailUri } from "../../utils/videoThumbnails";
 import { galleryService, GalleryThumbnailPipeline } from "../../services/gallery";
 
 const GRID_COLUMNS = 3;
 const GRID_GAP = 10;
+const INITIAL_MEDIA_SCOPE = "__initial__";
 
 const getItemFileName = (item) =>
   String(item?.original_file_name || item?.stored_file_name || item?.file_path || item?.path || item?.uri || "");
@@ -93,6 +89,7 @@ const getMediaItemKey = (item, index, scope = "media") => {
 };
 
 const getMediaItemId = (item) =>
+  getResolvedMediaItemId(item) ??
   item?.id ??
   item?.file_path ??
   item?.previewUri ??
@@ -121,8 +118,6 @@ const getMediaChildId = (item) =>
   item?.childProfileId ??
   null;
 
-const getMediaGroupKey = (group, index) => `group-${group.title}-${index}`;
-
 const getItemDate = (item) => {
   const date = new Date(item?.created_at || item?.createdAt || Date.now());
   return Number.isNaN(date.getTime()) ? new Date() : date;
@@ -138,31 +133,6 @@ const getEndOfDay = (date) => {
   const nextDate = new Date(date);
   nextDate.setHours(23, 59, 59, 999);
   return nextDate;
-};
-
-const isSameDay = (firstDate, secondDate) =>
-  firstDate.getFullYear() === secondDate.getFullYear() &&
-  firstDate.getMonth() === secondDate.getMonth() &&
-  firstDate.getDate() === secondDate.getDate();
-
-const formatGroupTitle = (date) => {
-  const today = getStartOfDay(new Date());
-  const yesterday = new Date(today);
-  yesterday.setDate(today.getDate() - 1);
-
-  if (isSameDay(date, today)) {
-    return "Today";
-  }
-
-  if (isSameDay(date, yesterday)) {
-    return "Yesterday";
-  }
-
-  return date.toLocaleDateString(undefined, {
-    month: "long",
-    day: "numeric",
-    year: "numeric",
-  });
 };
 
 const formatMonthGroupTitle = (date) => {
@@ -760,7 +730,7 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
 
   // PHASE 7: Fix memory leak - don't update ref on every render
   const requestGlobalRefreshRef = useRef(requestGlobalRefresh);
-  const loadedChildMediaRef = useRef(null);
+  const loadedChildMediaRef = useRef(INITIAL_MEDIA_SCOPE);
 
   useEffect(() => {
     requestGlobalRefreshRef.current = requestGlobalRefresh;
@@ -769,7 +739,7 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
   // PHASE 7: Proper cleanup for focus effect
   useFocusEffect(
     useCallback(() => {
-      const activeChildId = isChildAccount ? selectedChildId : null;
+      const activeChildId = isChildAccount ? selectedChildId ?? selectedChild?.id ?? null : "parent";
       if (loadedChildMediaRef.current === activeChildId) {
         return;
       }
@@ -803,10 +773,9 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
 
       return () => {
         isActive = false;
-        loadedChildMediaRef.current = null;
         task?.cancel?.();
       };
-    }, [isChildAccount, selectedChildId])
+    }, [isChildAccount, selectedChild?.id, selectedChildId])
   );
 
   const handleDateChange = (_, selectedDate) => {
@@ -874,7 +843,7 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
         message: `Sharing ${uris.length} files from Family Media Hub`,
         url: Platform.OS === "ios" ? uris[0] : uris.join("\n"),
       });
-    } catch (error) {
+    } catch (_error) {
       Alert.alert("Error", "Could not share items.");
     }
   }, [filteredMediaItems, selectionState.ids]);
@@ -909,15 +878,25 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
           <Text style={[styles.selectionCountText, { color: theme.text }]}>
             {selectionState.ids.size} Selected
           </Text>
-          <TouchableOpacity
-            onPress={() => {
-              const allIds = filteredMediaItems.map((item) => getMediaItemIdentity(item));
-              selectAll(allIds);
-            }}
-            style={styles.headerIcon}
-          >
-            <Ionicons name="checkmark-done" size={22} color={theme.primary} />
-          </TouchableOpacity>
+          <View style={styles.headerActions}>
+            <TouchableOpacity style={styles.headerIcon} onPress={handleBatchShare}>
+              <Ionicons name="share-social-outline" size={22} color={theme.text} />
+            </TouchableOpacity>
+            {canManageMedia ? (
+              <TouchableOpacity style={styles.headerIcon} onPress={handleBatchDelete}>
+                <Ionicons name="trash-outline" size={23} color="#EF4444" />
+              </TouchableOpacity>
+            ) : null}
+            <TouchableOpacity
+              onPress={() => {
+                const allIds = filteredMediaItems.map((item) => getMediaItemIdentity(item));
+                selectAll(allIds);
+              }}
+              style={styles.headerIcon}
+            >
+              <Ionicons name="checkmark-done" size={22} color={theme.primary} />
+            </TouchableOpacity>
+          </View>
         </View>
       ) : (
         <AppHeader
@@ -1019,19 +998,6 @@ export default function GalleryScreen({ navigation, onOpenMenu }) {
         getFileUri={getGalleryFileUri}
         getFileTitle={getGalleryFileTitle}
       />
-
-      {selectionState.isMode && (
-        <View style={[styles.selectionActionBar, softShadow]}>
-          <TouchableOpacity style={styles.actionItem} onPress={handleBatchShare}>
-            <Ionicons name="share-social-outline" size={22} color="#fff" />
-            <Text style={styles.actionText}>Share</Text>
-          </TouchableOpacity>
-          <TouchableOpacity style={styles.actionItem} onPress={handleBatchDelete}>
-            <Ionicons name="trash-outline" size={22} color="#FCA5A5" />
-            <Text style={[styles.actionText, { color: "#FCA5A5" }]}>Delete</Text>
-          </TouchableOpacity>
-        </View>
-      )}
 
       <Modal visible={filterVisible} transparent animationType="fade" onRequestClose={() => setFilterVisible(false)}>
         <View style={styles.filterOverlay}>
@@ -1404,6 +1370,10 @@ const styles = StyleSheet.create({
     height: moderateScale(44),
     alignItems: "center",
     justifyContent: "center",
+  },
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center",
   },
   selectionActionBar: {
     position: "absolute",

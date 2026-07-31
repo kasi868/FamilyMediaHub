@@ -85,6 +85,7 @@ export const getCachedMediaUri = async (uri, headers = {}) => {
 export default function useCachedMediaUri(uri, headers) {
   const [cachedUri, setCachedUri] = useState(null);
   const headersJson = useMemo(() => JSON.stringify(headers || {}), [headers]);
+  const stableHeaders = useMemo(() => JSON.parse(headersJson), [headersJson]);
 
   useEffect(() => {
     let active = true;
@@ -94,7 +95,7 @@ export default function useCachedMediaUri(uri, headers) {
       return;
     }
 
-    getCachedMediaUri(uri, headers).then((nextUri) => {
+    getCachedMediaUri(uri, stableHeaders).then((nextUri) => {
       if (active) {
         setCachedUri(nextUri);
       }
@@ -103,7 +104,7 @@ export default function useCachedMediaUri(uri, headers) {
     return () => {
       active = false;
     };
-  }, [uri, headersJson]);
+  }, [uri, stableHeaders]);
 
   return cachedUri;
 }
